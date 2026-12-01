@@ -663,6 +663,9 @@ async function bfUpload(job, filePath, from, to) {
       headers: {
         'User-Agent': BF_UA, Cookie: bfCookieHeader(),
         'X-CSRF-TOKEN': csrf, 'Referer': `https://${BF_HOST}/en`,
+        // The site's own page sends these two; /upload answers 419/403 without them.
+        'X-Requested-With': 'XMLHttpRequest',
+        'Accept': 'application/json, text/plain, */*',
         'Content-Type': 'multipart/form-data; boundary=' + boundary,
         'Content-Length': Buffer.byteLength(head) + size + Buffer.byteLength(tail),
       },
@@ -712,29 +715,73 @@ async function bfUpload(job, filePath, from, to) {
   }
 }
 
-// Upload through the signed-in Chrome page using a disk-backed file input.
-// Chrome handles the multipart transfer without buffering the video in JS.
-async function bfBrowserUpload(filePath, tick, size) {
-  const page = bfBrowserPage;
-  const fileName = path.basename(filePath);
-  // The file input is addressed by id through a locator so it is resolved again on
-  // every attempt: a one-shot element handle goes stale after any navigation and
-  // makes setInputFiles sit there until its 30s timeout.
-  if (!page.url().includes(BF_HOST)) {
-    await page.goto(`https://${BF_HOST}/en`, { waitUntil: 'domcontentloaded', timeout: 60000 });
-  }
-  await page.evaluate(() => {
+// Put the video on the page's own file input through CDP. Playwright's
+// setInputFiles waits for the element to be actionable, and after any in-page
+// re-render or navigation that wait ends in
+// "elementHandle.setInputFiles: Timeout 30000ms exceeded" while the upload never
+// starts. DOM.setFileInputFiles needs only a node id, so it either attaches the
+// file or fails at once with a real reason.
+async function bfAttachFileToPage(page, filePath) {
+  const created = await page.evaluate(() => {
     document.getElementById('__bf-upload')?.remove();
     const input = document.createElement('input');
     input.id = '__bf-upload';
     input.type = 'file';
     input.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0';
-    document.body.appendChild(input);
+    (document.body || document.documentElement).appendChild(input);
+    return Boolean(document.getElementById('__bf-upload'));
   });
+  if (!created) throw new Error('BestFile page par file input nahi bana (page abhi load ho raha hai). Upload dobara dabao.');
+  const client = await page.context().newCDPSession(page);
+  try {
+    const { root } = await client.send('DOM.getDocument', { depth: 1, pierce: true });
+    let nodeId = 0;
+    for (let i = 0; i < 25 && !nodeId; i++) {
+      ({ nodeId } = await client.send('DOM.querySelector', { nodeId: root.nodeId, selector: '#__bf-upload' }));
+      if (!nodeId) await new Promise((r) => setTimeout(r, 100));
+    }
+    if (!nodeId) throw new Error('BestFile page ka file input DOM me nahi mila (tab reload ho gaya?). Upload dobara dabao.');
+    await client.send('DOM.setFileInputFiles', { files: [filePath], nodeId });
+  } finally {
+    await client.detach().catch(() => {});
+  }
+  const count = await page.evaluate(() => document.getElementById('__bf-upload')?.files?.length || 0);
+  if (count !== 1) throw new Error('BestFile file input par video attach nahi hui. Chrome window kholo aur upload dobara dabao.');
+}
+
+// Upload through the signed-in Chrome page using a disk-backed file input.
+// Chrome handles the multipart transfer without buffering the video in JS.
+async function bfBrowserUpload(filePath, tick, size) {
+  const page = bfBrowserPage;
+  const fileName = path.basename(filePath);
+  if (!page.url().includes(BF_HOST)) {
+    await page.goto(`https://${BF_HOST}/en`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  }
+  const challenged = await page
+    .evaluate(() => /just a moment|__cf_chl|challenge-platform/i.test(document.title + ' ' + (document.body ? document.body.innerText.slice(0, 200) : '')))
+    .catch(() => false);
+  if (challenged) {
+    throw new Error('BestFile Chrome window Cloudflare check par hai. Window kholo, check complete karo, phir upload dobara dabao.');
+  }
   let res;
   let progressTimer;
   try {
-    await page.locator('#__bf-upload').setInputFiles(filePath, { timeout: 60000 });
+    // Two tries: a tab that navigated (or a page that re-rendered the body) is
+    // reloaded once, which is enough for the injected input to stick.
+    let attachError = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await bfAttachFileToPage(page, filePath);
+        attachError = null;
+        break;
+      } catch (e) {
+        attachError = e;
+        if (attempt === 0) {
+          await page.goto(`https://${BF_HOST}/en`, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+        }
+      }
+    }
+    if (attachError) throw attachError;
     await page.evaluate(() => { window.__bfUploadProgress = 0; });
     progressTimer = setInterval(() => {
       page.evaluate(() => window.__bfUploadProgress || 0)
