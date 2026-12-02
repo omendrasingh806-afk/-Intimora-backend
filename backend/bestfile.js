@@ -430,11 +430,15 @@ function challengeFingerprint(r) {
 // else.
 async function bfProbe(pageId, proxyOverride) {
   const id = String(pageId || "").replace(/[^A-Za-z0-9_-]/g, "");
-  const proxy = proxyOverride === undefined ? activeProxy : normalizeProxy(proxyOverride);
+  // An explicit proxy is probed alone; otherwise the probe walks the pool the way
+  // a real resolve does, so its answer is what production would have done.
+  let proxy = proxyOverride === undefined ? activeProxy : normalizeProxy(proxyOverride);
+  const attempts = proxyOverride === undefined ? proxyAttempts(Math.min(4, PROXY_POOL.length)) : [proxy];
   const out = {
     id,
     egress: proxy ? "proxy:" + proxyLabel(proxy) : "direct",
     pool: PROXY_POOL.length,
+    tries: [],
     steps: [],
   };
   if (!id) return out;
@@ -442,24 +446,36 @@ async function bfProbe(pageId, proxyOverride) {
   const step = (name, extra) => out.steps.push({ step: name, ms: Date.now() - started, ...extra });
 
   let session = null;
-  try {
-    const r = await rawRequest(`https://${BF_HOST}/en/${encodeURIComponent(id)}/file`, { headers: { Accept: "text/html" }, proxy });
-    const title = (r.body.match(/<title>([^<]*)</) || [])[1] || "";
-    const csrf = csrfFrom(r.body);
-    session = { jar: {}, csrf };
-    step("page", {
-      status: r.status,
-      csrf: Boolean(csrf),
-      title: title.slice(0, 80),
-      interstitial: /please wait|just a moment|__cf_chl|challenge/i.test(r.body),
-      challenge: challengeFingerprint(r),
-    });
-    if (r.status !== 200 || !csrf) return out;
-    storeCookies(session.jar, r.headers["set-cookie"]);
-  } catch (e) {
-    step("page", { error: e.message });
-    return out;
+  for (const candidate of attempts) {
+    proxy = candidate;
+    try {
+      const r = await rawRequest(`https://${BF_HOST}/en/${encodeURIComponent(id)}/file`, { headers: { Accept: "text/html" }, proxy });
+      const title = (r.body.match(/<title>([^<]*)</) || [])[1] || "";
+      const csrf = csrfFrom(r.body);
+      out.tries.push({ proxy: proxyLabel(proxy), status: r.status, csrf: Boolean(csrf) });
+      step("page", {
+        proxy: proxyLabel(proxy),
+        status: r.status,
+        csrf: Boolean(csrf),
+        title: title.slice(0, 80),
+        interstitial: /please wait|just a moment|__cf_chl|challenge/i.test(r.body),
+        challenge: challengeFingerprint(r),
+      });
+      if (r.status !== 200 || !csrf) {
+        session = null;
+        continue;
+      }
+      session = { jar: {}, csrf };
+      storeCookies(session.jar, r.headers["set-cookie"]);
+      out.egress = proxy ? "proxy:" + proxyLabel(proxy) : "direct";
+      break;
+    } catch (e) {
+      out.tries.push({ proxy: proxyLabel(proxy), error: e.message });
+      step("page", { proxy: proxyLabel(proxy), error: e.message });
+      session = null;
+    }
   }
+  if (!session) return out;
 
   let link = null;
   try {
