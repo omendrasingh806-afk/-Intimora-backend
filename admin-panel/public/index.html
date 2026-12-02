@@ -355,10 +355,13 @@ async function loadVideos() {
                          : `<button class="btn-secondary btn-sm" onclick="reprocessVideo('${esc(v.id)}')">🔄 Re-process</button>`;
       const bfBtn = v.bestfile ? ''
                    : `<button class="btn-secondary btn-sm" onclick="setBestfileLink('${esc(v.id)}')">🔗 BestFile link</button>`;
+      // Trailer BestFile par nahi gaya (upload fail) → link yahan se add karo.
+      const trBtn = v.trailer && !v.trailer.bestfile
+                   ? `<button class="btn-secondary btn-sm" onclick="setTrailerLink('${esc(v.id)}')">🎬 Trailer link</button>` : '';
       return `<div class="video-item"><div class="video-item-info">
           <div class="video-item-title">${esc(title)} ${badge} ${fs} ${bf}</div>
           <div class="video-item-meta">${size} · ${dur} · ${date}${v.bestfile ? ' · ' + esc(v.bestfile.download_link) : ''}</div></div>
-          ${bfBtn}${btn}<button class="btn-danger btn-sm" onclick="deleteVideo('${esc(v.id)}')">Delete</button></div>`;
+          ${trBtn}${bfBtn}${btn}<button class="btn-danger btn-sm" onclick="deleteVideo('${esc(v.id)}')">Delete</button></div>`;
     }).join('');
   } catch (e) { showStatus('Error loading videos: ' + e.message, 'error'); }
 }
@@ -372,7 +375,7 @@ function renderJobs(jobs) {
   box.innerHTML = jobs.map(j => {
     const b = j.status === 'running' ? ['badge-run', 'Running'] : j.status === 'queued' ? ['badge-q', 'Queued']
             : j.status === 'done' ? ['badge-ok', 'Done'] : ['badge-bad', 'Failed'];
-    const kind = j.kind === 'upload' ? '⬆️ Upload' : '🔄 Re-process';
+    const kind = j.kind === 'upload' ? '⬆️ Upload' : j.kind === 'trailer' ? '🎬 Trailer link' : '🔄 Re-process';
     const pct = Math.round(j.percent);
     const meta = [j.detail, j.speed, j.eta ? 'ETA ' + j.eta : ''].filter(Boolean).join(' · ');
     const skipped = j.status === 'done' && j.result?.skipped ? ' (already fast-start, nothing changed)' : '';
@@ -406,7 +409,7 @@ async function pollJobs() {
     for (const j of jobs) {
       if (prevStatus[j.id] && prevStatus[j.id] !== j.status) {
         changed = true;
-        if (j.status === 'done') showStatus(`✅ ${j.kind === 'upload' ? 'Upload' : 'Re-process'} finished: ${j.title}`, 'success');
+        if (j.status === 'done') showStatus(`✅ ${j.kind === 'upload' ? 'Upload' : j.kind === 'trailer' ? 'Trailer link' : 'Re-process'} finished: ${j.title}`, 'success');
         if (j.status === 'error') showStatus(`❌ Failed: ${j.title} — ${j.error}`, 'error');
       }
       prevStatus[j.id] = j.status;
@@ -496,6 +499,22 @@ async function setBestfileLink(id) {
     if (!j.ok) return showStatus(j.error || 'Failed to save link', 'error');
     showStatus('BestFile link saved — Telegram: ' + (j.data.telegram || 'n/a'), 'success');
     loadVideos();
+  } catch (e) { showStatus('Error: ' + e.message, 'error'); }
+}
+
+// Trailer ka BestFile link manually add karo (trailer upload fail hone par).
+// Server ise ek job ki tarah chalata hai, is liye live progress "Jobs" me dikhti hai.
+async function setTrailerLink(id) {
+  const link = prompt('Trailer ka BestFile link paste karo:\n(e.g. https://bestfile.io/TRPTvIvfgUj8Y9i/file)');
+  if (!link) return;
+  try {
+    const j = await fetch('/api/trailer/' + encodeURIComponent(id) + '/link', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ download_link: link.trim() }),
+    }).then((r) => r.json());
+    if (!j.ok) return showStatus(j.error || 'Failed to save trailer link', 'error');
+    showStatus('Trailer link save ho raha hai — live progress "Jobs" me dekho ⬇️', 'info');
+    pollJobs();
   } catch (e) { showStatus('Error: ' + e.message, 'error'); }
 }
 

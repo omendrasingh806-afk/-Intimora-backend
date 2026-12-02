@@ -134,14 +134,27 @@ function remuxFastStart(input, output, onBytes) {
 // ================= Job system (live tracking) =================
 const STEPS = {
   reprocess: [['download', 'Download'], ['check', 'Check moov'], ['convert', 'Move moov to start'], ['connect', 'Connect'], ['video', 'Upload video'], ['meta', 'Metadata'], ['cleanup', 'Delete old']],
+  trailer: [['check', 'Check trailer link'], ['bestfile', 'Save BestFile link'], ['meta', 'Update metadata']],
 };
 // Upload steps are built per-job from the selected targets.
 // Metadata always goes to Telegram, so 'connect' + 'meta' are always present.
-function buildUploadSteps(targets) {
-  const steps = [['check', 'Check moov'], ['convert', 'Move moov to start'], ['connect', 'Connect to Telegram']];
+//
+// Trailer steps are added only when the user actually attached a trailer file:
+// no trailer means the bar is just the video + metadata, exactly as before.
+function buildUploadSteps(targets, hasTrailer = false) {
+  const steps = [['check', 'Check moov'], ['convert', 'Move moov to start']];
+  if (hasTrailer) steps.push(['tcheck', 'Trailer: moov check'], ['tconvert', 'Trailer: move moov']);
+  steps.push(['connect', 'Connect to Telegram']);
   for (const t of targets) {
-    if (t === 'telegram') steps.push(['video', 'Upload to Telegram'], ['thumb', 'Thumbnail']);
-    if (t === 'bestfile') steps.push(['bestfile', 'Upload to BestFile']);
+    if (t === 'telegram') {
+      steps.push(['video', 'Upload to Telegram']);
+      if (hasTrailer) steps.push(['ttg', 'Trailer to Telegram']);
+      steps.push(['thumb', 'Thumbnail']);
+    }
+    if (t === 'bestfile') {
+      steps.push(['bestfile', 'Upload to BestFile']);
+      if (hasTrailer) steps.push(['tbf', 'Trailer to BestFile']);
+    }
   }
   steps.push(['meta', 'Metadata']);
   return steps;
@@ -149,14 +162,14 @@ function buildUploadSteps(targets) {
 const jobs = new Map();
 let queue = Promise.resolve();
 
-function createJob(kind, title, videoId = null, targets = []) {
+function createJob(kind, title, videoId = null, targets = [], hasTrailer = false) {
   const job = {
     id: crypto.randomBytes(4).toString('hex'), kind, title, videoId,
     targets: (targets || []).slice(),
     status: 'queued', stage: 'Waiting in queue…', percent: 0,
     detail: '', speed: '', eta: '', log: [], error: null, result: null,
     createdAt: Date.now(), startedAt: null, finishedAt: null, temp: [],
-    steps: (kind === 'upload' ? buildUploadSteps(targets) : STEPS[kind])
+    steps: (kind === 'upload' ? buildUploadSteps(targets, hasTrailer) : STEPS[kind])
       .map(([key, label]) => ({ key, label, state: 'pending' })),
   };
   jobs.set(job.id, job);
@@ -862,7 +875,7 @@ async function doUpload(job, p) {
   // it can show the first frame.
   let trailerPath = p.trailerPath || null;
   if (trailerPath) {
-    job.stage = 'Trailer: checking where moov atom is…';
+    job.stage = 'Trailer: checking where moov atom is…'; job.percent = 2; step(job, 'tcheck', 'running');
     const tinfo = analyzeMp4(trailerPath);
     jlog(job, `Trailer atoms: ${tinfo.atoms.slice(0, 6).join(', ')} → ${tinfo.fastStart ? 'moov at START (fast-start OK)' : 'NOT fast-start'}`);
     const tExt = path.extname(p.trailerName || '').toLowerCase();
@@ -870,24 +883,50 @@ async function doUpload(job, p) {
       if (!ffmpegAvailable) throw new Error('ffmpeg not found — cannot make the trailer fast-start. Run "npm install" or install ffmpeg.');
       const tOut = path.join(WORK_DIR, `fst-${job.id}.mp4`);
       job.temp.push(tOut);
-      job.stage = 'Trailer: moving moov to start (no re-encode)…';
+      job.stage = 'Trailer: moving moov to start (no re-encode)…'; step(job, 'tconvert', 'running');
       jlog(job, 'Trailer: converting to fast-start');
       await remuxFastStart(trailerPath, tOut, () => {});
       if (!analyzeMp4(tOut).fastStart) throw new Error('Converted trailer still is not fast-start');
       rm(trailerPath);
       trailerPath = tOut;
       jlog(job, `Trailer converted OK — moov is now at the START (${fmtBytes(fs.statSync(tOut).size)})`);
+      step(job, 'tconvert', 'done');
     } else {
       jlog(job, 'Trailer: moov already at start → conversion skipped');
+      step(job, 'tconvert', 'skipped');
     }
+    step(job, 'tcheck', 'done');
   }
 
   // ---- Allocate percent ranges across selected targets ----
-  let cursor = upFrom;
-  let tgEnd = 100, bfStart = cursor;
-  if (hasTg && hasBf) { tgEnd = Math.round(cursor + (100 - cursor) * 0.5); bfStart = tgEnd; }
-  else if (hasTg) { tgEnd = 100; }
-  else { bfStart = cursor; }
+  // Every upload gets its own slice of the bar, trailer included, so a trailer
+  // in flight shows its own percent instead of hiding inside the video's range.
+  // Metadata keeps the last 5 points and lands the job on 100.
+  const uploadEnd = 95;
+  const cursor = upFrom;
+  const weights = [];
+  if (hasTg) {
+    weights.push(['video', 1]);
+    if (trailerPath) weights.push(['ttg', 0.3]);
+    weights.push(['thumb', 0.02]);
+  }
+  if (hasBf) {
+    weights.push(['bestfile', 1]);
+    if (trailerPath) weights.push(['tbf', 0.3]);
+  }
+  const totalWeight = weights.reduce((sum, [, w]) => sum + w, 0) || 1;
+  const range = {};
+  let pct = cursor;
+  for (const [key, w] of weights) {
+    const next = pct + (uploadEnd - cursor) * (w / totalWeight);
+    range[key] = [pct, next];
+    pct = next;
+  }
+  const tgRange = range.video || [cursor, uploadEnd];
+  const tgTrailerRange = range.ttg || [cursor, uploadEnd];
+  const thumbRange = range.thumb || [cursor, uploadEnd];
+  const bfRange = range.bestfile || [cursor, uploadEnd];
+  const bfTrailerRange = range.tbf || [cursor, uploadEnd];
 
   let tgInfo = null;
 
@@ -907,14 +946,15 @@ async function doUpload(job, p) {
   if (hasTg) {
     step(job, 'video', 'running');
     job.stage = '⬆️ Uploading video to Telegram…';
-    const { msg: videoMsg, size } = await sendVideo(job, inputVideo, finalPath, p.title, p.thumbPath, cursor, tgEnd);
+    const { msg: videoMsg, size } = await sendVideo(job, inputVideo, finalPath, p.title, p.thumbPath, tgRange[0], tgRange[1]);
     step(job, 'video', 'done');
 
     // The trailer lives in the same Telegram video channel, so the player
     // streams it from there and the metadata message carries its ids.
     if (trailerPath) {
+      step(job, 'ttg', 'running');
       job.stage = '⬆️ Uploading trailer to Telegram…';
-      const tmsg = await sendVideo(job, inputVideo, trailerPath, `${p.title} (trailer)`, null, Math.min(99, tgEnd - 1), Math.min(99, tgEnd - 1));
+      const tmsg = await sendVideo(job, inputVideo, trailerPath, `${p.title} (trailer)`, null, tgTrailerRange[0], tgTrailerRange[1]);
       const tdoc = tmsg.msg.document || tmsg.msg.media?.document;
       trailerTg = {
         tg_doc_id: tdoc?.id ? String(tdoc.id) : '', tg_access_hash: tdoc?.accessHash ? String(tdoc.accessHash) : '',
@@ -923,10 +963,11 @@ async function doUpload(job, p) {
         tg_filename: (p.trailerName || 'trailer.mp4').replace(/\.[^.]+$/, '') + '.mp4',
       };
       jlog(job, `Trailer uploaded to Telegram (msg ${tmsg.msg.id})`);
+      step(job, 'ttg', 'done');
     }
 
     step(job, 'thumb', 'running');
-    job.stage = '⬆️ Uploading thumbnail to Telegram…'; job.percent = Math.min(99, tgEnd - 1);
+    job.stage = '⬆️ Uploading thumbnail to Telegram…'; job.percent = Math.min(94, thumbRange[1]);
     jlog(job, 'Uploading thumbnail');
     const thumbMsg = await tg.sendFile(inputThumb, { file: p.thumbPath, forceDocument: false, workers: 2 });
     step(job, 'thumb', 'done');
@@ -968,7 +1009,7 @@ async function doUpload(job, p) {
     step(job, 'bestfile', 'running');
     job.stage = '⬆️ Uploading video to BestFile…';
     try {
-      bfInfo = await bfUpload(job, finalPath, bfStart, 100);
+      bfInfo = await bfUpload(job, finalPath, bfRange[0], bfRange[1]);
       step(job, 'bestfile', 'done');
       jlog(job, `BestFile upload done → ${bfInfo.download_link}`);
     } catch (e) {
@@ -983,12 +1024,17 @@ async function doUpload(job, p) {
 
   // The trailer is stored on both sides as well: Telegram above, BestFile here.
   if (hasBf && trailerPath) {
+    step(job, 'tbf', 'running');
     job.stage = '⬆️ Uploading trailer to BestFile…';
     try {
-      trailerBf = await bfUpload(job, trailerPath, Math.min(99, bfStart), 100);
+      trailerBf = await bfUpload(job, trailerPath, bfTrailerRange[0], bfTrailerRange[1]);
       jlog(job, `Trailer on BestFile → ${trailerBf.download_link}`);
+      step(job, 'tbf', 'done');
     } catch (e) {
+      job.trailerError = e.message;
+      step(job, 'tbf', 'error');
       jlog(job, '⚠️ Trailer BestFile upload skipped: ' + e.message);
+      jlog(job, 'Trailer Telegram par save hai; BestFile link "🎬 Trailer link" button se add karo.');
     }
   }
 
@@ -1033,9 +1079,54 @@ async function doUpload(job, p) {
   localMetadata.unshift({ ...metadata, is_fast_start: true });
   saveMetadata();
   job.result = {
-    id: metadata.id, targets, telegram: hasTg, bestfile: bfDone,
+    id: metadata.id, targets, telegram: hasTg, bestfile: bfDone, trailer: !!trailerTg || !!trailerBf,
     ...(job.bestfileError ? { bestfileError: job.bestfileError } : {}),
+    ...(job.trailerError ? { trailerError: job.trailerError } : {}),
   };
+}
+
+// ================= Job: attach an existing trailer link =================
+// The trailer file is often already on BestFile while the panel's own upload of
+// it failed (Cloudflare). This fills only the BestFile half of the trailer and
+// leaves the Telegram ids from the original upload untouched.
+async function doAttachTrailer(job, v, link) {
+  step(job, 'check', 'running');
+  job.stage = 'Trailer link check kar raha hoon…'; job.percent = 5;
+  const idMatch = link.match(/bestfile\.io\/(?:en\/)?([A-Za-z0-9]+)/i);
+  jlog(job, idMatch ? `BestFile trailer id: ${idMatch[1]}` : 'BestFile id link se nahi mila — link as-is save hoga');
+
+  // Pehle check: trailer Telegram par already hai ya nahi. Hone par sirf BestFile
+  // link jodta hai; na hone par trailer sirf BestFile se chalega.
+  const hasTgTrailer = !!(v.trailer && v.trailer.tg_doc_id);
+  jlog(job, hasTgTrailer
+    ? 'Trailer pehle se Telegram par hai — sirf BestFile link add hoga'
+    : 'Telegram trailer nahi hai — player sirf BestFile trailer use karega');
+  step(job, 'check', 'done');
+
+  step(job, 'bestfile', 'running');
+  job.stage = 'Trailer ka BestFile link save kar raha hoon…'; job.percent = 40;
+  v.trailer = {
+    ...(v.trailer || {}),
+    bestfile: {
+      download_id: idMatch ? idMatch[1] : (v.trailer?.bestfile?.download_id || ''),
+      download_link: link,
+      size: v.trailer?.bestfile?.size || Number(v.trailer?.tg_size) || 0,
+    },
+  };
+  saveMetadata();
+  step(job, 'bestfile', 'done');
+  job.percent = 55;
+
+  step(job, 'meta', 'running');
+  job.stage = 'Metadata Telegram par update kar raha hoon…'; job.percent = 70;
+  if (!v.meta_msg_id) throw new Error('Is video ka metadata message id nahi hai — pehle Telegram se sync karo');
+  await ensureConnected();
+  const inputMeta = await tg.getInputEntity(config.metaChannel);
+  await tg.editMessage(inputMeta, { message: v.meta_msg_id, text: JSON.stringify(tgMetaOf(v)) });
+  step(job, 'meta', 'done');
+  jlog(job, `Trailer BestFile link saved → ${link}`);
+
+  job.result = { id: v.id, trailer: link, telegramTrailer: hasTgTrailer ? 'kept' : 'none' };
 }
 
 // ================= Job: re-process =================
@@ -1263,7 +1354,8 @@ app.post('/api/upload', upload.fields([{ name: 'video', maxCount: 1 }, { name: '
   const targets = parseTargets(req.body.targets);
   const needsThumb = targets.includes('telegram');
   if (needsThumb && !t) return bad('Thumbnail required (needed for Telegram upload)');
-  const job = createJob('upload', req.body.title, null, targets);
+  const hasTrailer = !!tr;
+  const job = createJob('upload', req.body.title, null, targets, hasTrailer);
   runJob(job, (j) => doUpload(j, {
     title: req.body.title, description: req.body.description, exclusive: req.body.exclusive === 'true', premium: req.body.premium === 'true',
     duration: parseInt(req.body.duration) || 0, videoPath: v.path, thumbPath: t?.path, thumbSize: t?.size || 0, origName: v.originalname,
@@ -1326,6 +1418,29 @@ app.post('/api/bestfile/:id/link', async (req, res) => {
 
   saveMetadata();
   res.json({ ok: true, data: { video: v, telegram } });
+});
+
+// Add a trailer's BestFile link by hand. The trailer file may already be on
+// BestFile while the panel's upload of it failed. Runs as a tracked job so the
+// panel shows each step live, then edits the Telegram metadata message.
+app.post('/api/trailer/:id/link', async (req, res) => {
+  const v = localMetadata.find((x) => x.id === req.params.id);
+  if (!v) return res.status(404).json({ ok: false, error: 'Video not found' });
+
+  const link = String((req.body && req.body.download_link) || '').trim();
+  if (!/^https?:\/\/\S+$/i.test(link)) {
+    return res.status(400).json({ ok: false, error: 'Valid http(s) link required' });
+  }
+
+  for (const j of jobs.values()) {
+    if (j.videoId === v.id && j.kind === 'trailer' && (j.status === 'queued' || j.status === 'running')) {
+      return res.status(409).json({ ok: false, error: 'Trailer already being saved', jobId: j.id });
+    }
+  }
+
+  const job = createJob('trailer', v.title || v.video?.tg_filename || 'Untitled', v.id, v.targets || []);
+  runJob(job, (j) => doAttachTrailer(j, v, link));
+  res.json({ ok: true, data: { jobId: job.id, telegramTrailer: !!(v.trailer && v.trailer.tg_doc_id) } });
 });
 
 app.post('/api/sync-videos', async (req, res) => {
