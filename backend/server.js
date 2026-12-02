@@ -369,15 +369,20 @@ app.get("/api/videos/:id/thumbnail", async (req, res) => {
     // Its poster lives on the other host and is already in thumbnailUrl.
     if (v.external === true) return fail(res, "No thumbnail", 404);
     if (!v.thumbnail) return fail(res, "No thumbnail", 404);
+    // The bytes behind one video's poster never change, so the ETag is derived
+    // from the video id alone: a returning browser revalidates with one tiny 304
+    // instead of waiting for another Telegram read.
+    const etag = 'W/"thumb-' + v.id + '"';
+    res.set("ETag", etag);
+    res.set("Cache-Control", "public, max-age=604800, s-maxage=604800, stale-while-revalidate=604800, immutable");
+    res.set("Cross-Origin-Resource-Policy", "cross-origin");
+    res.set("Vary", "Origin");
+    if (req.headers["if-none-match"] === etag) return res.status(304).end();
+
     const streamFormat = store.toStreamFormat(v);
     const img = await tg.fetchThumbnail(streamFormat);
     if (!img) return fail(res, "No thumbnail", 404);
     res.set("Content-Type", "image/jpeg");
-    // A poster is one file for every visitor. Without s-maxage only the browser
-    // kept it, so each new visitor still paid for a Telegram read.
-    res.set("Cache-Control", "public, max-age=86400, s-maxage=86400, stale-while-revalidate=604800");
-    res.set("Cross-Origin-Resource-Policy", "cross-origin");
-    res.set("Vary", "Origin");
     res.send(img);
   } catch (e) {
     fail(res, e.message, 500);

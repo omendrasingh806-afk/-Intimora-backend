@@ -570,8 +570,42 @@ async function readFileRange(video, start, end) {
   return result;
 }
 
+// A poster is asked for by every card of every listing, but it is one immutable
+// photo per video. Keeping the bytes means a warm host answers the next card from
+// memory instead of paying two Telegram round trips again.
+const THUMB_CACHE_ENTRIES = Math.max(20, Number(process.env.TG_THUMB_CACHE_ENTRIES) || 150);
+const thumbCache = new Map(); // cache key -> Buffer
+
+function thumbCacheKey(video) {
+  return video.thumb_msg_id ? "m" + video.thumb_msg_id : video.thumb_doc_id ? "d" + video.thumb_doc_id : "";
+}
+
+function rememberThumb(key, bytes) {
+  if (!key || !bytes || !bytes.length) return;
+  if (thumbCache.size >= THUMB_CACHE_ENTRIES) thumbCache.delete(thumbCache.keys().next().value);
+  thumbCache.set(key, bytes);
+}
+
+// Cards render a poster at a few hundred pixels, so the biggest Telegram size up
+// to 480px is plenty. Asking for the full photo instead moved 80-220 KB per card
+// where 15-30 KB does the same job.
+function smallPhotoSize(photo) {
+  const sizes = (photo && photo.sizes) || [];
+  const usable = sizes.filter(
+    (s) => s && typeof s.w === "number" && s.w > 0 && s.className !== "PhotoStrippedSize" && s.className !== "PhotoCachedSize"
+  );
+  if (!usable.length) return undefined;
+  const small = usable.filter((s) => s.w <= 480).sort((a, b) => b.w - a.w);
+  if (small.length) return small[0];
+  return usable.sort((a, b) => a.w - b.w)[0];
+}
+
 // thumbnail (separate photo) — fetch whole small image using downloadMedia (no file ref needed)
 async function fetchThumbnail(video) {
+  const cacheKey = thumbCacheKey(video);
+  const cached = cacheKey ? thumbCache.get(cacheKey) : undefined;
+  if (cached) return cached;
+
   if (!video.thumb_msg_id) {
     // Fallback: try file-based approach
     if (!video.thumb_doc_id) return null;
@@ -589,7 +623,9 @@ async function fetchThumbnail(video) {
         precise: false,
         cdnSupported: false,
       }));
-      return res.bytes || null;
+      const bytes = res.bytes || null;
+      if (bytes) rememberThumb(cacheKey, bytes);
+      return bytes;
     } catch {}
     return null;
   }
@@ -601,7 +637,18 @@ async function fetchThumbnail(video) {
     const messages = await client.getMessages(thumbChannel, { ids: [video.thumb_msg_id] });
     if (!messages || messages.length === 0) return null;
     const msg = messages[0];
-    const bytes = await client.downloadMedia(msg, { outputFile: null });
+    const size = smallPhotoSize(msg.photo);
+    let bytes = null;
+    if (size) {
+      try {
+        bytes = await client.downloadMedia(msg, { outputFile: null, thumb: size });
+      } catch (e) {
+        // A size the server no longer keeps must not cost the poster.
+        console.log("[fetchThumbnail] small size failed, using the full photo:", e.message);
+      }
+    }
+    if (!bytes) bytes = await client.downloadMedia(msg, { outputFile: null });
+    if (bytes) rememberThumb(cacheKey, bytes);
     return bytes || null;
   } catch (e) {
     console.log("[fetchThumbnail] downloadMedia failed:", e.message);
