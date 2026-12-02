@@ -86,6 +86,17 @@ function splitProxies(value) {
 // and the B2 redirect) when they were checked. They come and go, which is why a
 // failure only parks one: the rest of the pool is tried on the next attempt.
 const BF_PROXY_BUILTIN = [
+  "http://34.105.252.3:3128",
+  "http://45.55.139.13:5533",
+  "http://130.110.103.245:3128",
+  "http://59.15.44.65:3128",
+  "http://203.86.122.227:3128",
+  "http://43.128.144.133:18080",
+  "http://43.161.205.36:80",
+  "http://193.124.33.31:2052",
+  "http://90.156.160.234:3128",
+  "http://173.212.207.102:1214",
+  "http://43.155.62.157:443",
   "http://103.130.61.61:8081",
   "http://103.237.102.191:11111",
 ];

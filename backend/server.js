@@ -416,10 +416,14 @@ app.get("/api/videos/:id/stream", async (req, res) => {
     if (bf && bf.download_link) {
       let cdnUrl = null;
       try {
-        // A cached link answers at once. A cold one gets a short budget and then
+        // A cached link answers at once. A cold one gets this budget and then
         // keeps resolving behind this request, so bytes start immediately and
-        // the next play is a redirect.
-        cdnUrl = await bestfile.bfGetCdnUrl(bf.download_link, { budgetMs: 4000 });
+        // the next play is a redirect. The scrape leaves through a proxy, which
+        // costs a few seconds, so the budget is wide enough for it to finish
+        // inside one serverless invocation (BESTFILE_STREAM_BUDGET_MS overrides).
+        cdnUrl = await bestfile.bfGetCdnUrl(bf.download_link, {
+          budgetMs: Math.max(1000, Number(process.env.BESTFILE_STREAM_BUDGET_MS) || 8000),
+        });
       } catch (e) {
         console.error("bestfile cdn error:", e.message);
       }
