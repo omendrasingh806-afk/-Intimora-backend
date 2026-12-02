@@ -933,6 +933,17 @@ async function doUpload(job, p) {
 
     const doc = videoMsg.document || videoMsg.media?.document;
     const photo = thumbMsg.photo || thumbMsg.media?.photo;
+    // Telegram's own label for a card-sized version of this photo. Saved with the
+    // metadata so the backend can read the poster in one call instead of asking
+    // the channel for the message and then searching its sizes.
+    const thumbType = (() => {
+      const sizes = (photo?.sizes || []).filter((s) => s && typeof s.w === 'number' && s.w > 0
+        && s.className !== 'PhotoStrippedSize' && s.className !== 'PhotoCachedSize');
+      if (!sizes.length) return '';
+      const small = sizes.filter((s) => s.w <= 480).sort((a, b) => b.w - a.w);
+      const pick = small[0] || sizes.slice().sort((a, b) => a.w - b.w)[0];
+      return pick.type || '';
+    })();
     tgInfo = {
       video: {
         tg_doc_id: doc?.id ? String(doc.id) : '', tg_access_hash: doc?.accessHash ? String(doc.accessHash) : '',
@@ -943,6 +954,7 @@ async function doUpload(job, p) {
       thumbnail: {
         thumb_doc_id: photo?.id ? String(photo.id) : '', thumb_access_hash: photo?.accessHash ? String(photo.accessHash) : '',
         thumb_file_ref: refToBase64(photo?.fileReference), thumb_size: p.thumbSize, thumb_msg_id: thumbMsg.id,
+        thumb_stype: thumbType,
       },
       meta_msg_id: null,
     };
@@ -1188,7 +1200,7 @@ async function syncVideosFromTelegram() {
           tg_size: Number(d.size), tg_mime: d.mimeType, tg_channel: config.videoChannel, tg_msg_id: m.id,
           tg_filename: d.attributes?.find((a) => a.fileName)?.fileName || 'video.mp4',
         },
-        thumbnail: { thumb_doc_id: '', thumb_access_hash: '', thumb_file_ref: '', thumb_size: 0, thumb_msg_id: null },
+        thumbnail: { thumb_doc_id: '', thumb_access_hash: '', thumb_file_ref: '', thumb_size: 0, thumb_msg_id: null, thumb_stype: '' },
         is_fast_start: null, // unknown until re-process checks it
         createdAt: typeof m.date === 'number' ? m.date : Math.floor(Date.now() / 1000),
       });

@@ -833,6 +833,7 @@ app.post("/api/admin/metadata", adminAuth, async (req, res) => {
         fileRef: metadata.thumbnail.thumb_file_ref || metadata.thumbnail.fileRef,
         size: metadata.thumbnail.thumb_size || metadata.thumbnail.size,
         msgId: metadata.thumbnail.thumb_msg_id || metadata.thumbnail.msgId,
+        thumbType: metadata.thumbnail.thumbType || metadata.thumbnail.thumb_stype || "",
       };
     }
 

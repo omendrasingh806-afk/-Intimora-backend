@@ -22,6 +22,7 @@ function toStreamFormat(m) {
     thumb_file_ref: m.thumbnail ? (m.thumbnail.fileRef || m.thumbnail.thumb_file_ref) : "",
     thumb_size: m.thumbnail ? (m.thumbnail.size || m.thumbnail.thumb_size) : 0,
     thumb_msg_id: m.thumbnail ? (m.thumbnail.msgId || m.thumbnail.thumb_msg_id) : null,
+    thumbType: m.thumbnail ? (m.thumbnail.thumbType || m.thumbnail.thumb_stype || "") : "",
   };
 }
 

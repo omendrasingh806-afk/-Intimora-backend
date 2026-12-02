@@ -575,6 +575,9 @@ async function readFileRange(video, start, end) {
 // memory instead of paying two Telegram round trips again.
 const THUMB_CACHE_ENTRIES = Math.max(20, Number(process.env.TG_THUMB_CACHE_ENTRIES) || 150);
 const thumbCache = new Map(); // cache key -> Buffer
+// Size type learned from the message, so a second request on this host skips the
+// channel read even for videos uploaded before the type was saved in metadata.
+const thumbTypeCache = new Map(); // cache key -> Telegram size label
 
 function thumbCacheKey(video) {
   return video.thumb_msg_id ? "m" + video.thumb_msg_id : video.thumb_doc_id ? "d" + video.thumb_doc_id : "";
@@ -605,6 +608,31 @@ async function fetchThumbnail(video) {
   const cacheKey = thumbCacheKey(video);
   const cached = cacheKey ? thumbCache.get(cacheKey) : undefined;
   if (cached) return cached;
+
+  // Fast path: the Telegram size type saved at upload time turns the poster into
+  // one upload.getFile call, with no channel read and no photo-size search. A
+  // cold host spends its seconds on the handshake, so every round trip counts.
+  const savedType = video.thumbType || (cacheKey ? thumbTypeCache.get(cacheKey) : "");
+  if (savedType && video.thumb_doc_id && video.thumb_access_hash) {
+    try {
+      const client = await getClient();
+      const loc = makePhotoLocation(video.thumb_doc_id, video.thumb_access_hash, video.thumb_file_ref, savedType);
+      const res = await client.invoke(new Api.upload.GetFile({
+        location: loc,
+        offset: BigInt(0),
+        limit: PART,
+        precise: false,
+        cdnSupported: false,
+      }));
+      const bytes = res.bytes || null;
+      if (bytes && bytes.length) {
+        rememberThumb(cacheKey, bytes);
+        return bytes;
+      }
+    } catch (e) {
+      console.log("[fetchThumbnail] saved size failed, falling back to the message:", e.message);
+    }
+  }
 
   if (!video.thumb_msg_id) {
     // Fallback: try file-based approach
@@ -638,6 +666,7 @@ async function fetchThumbnail(video) {
     if (!messages || messages.length === 0) return null;
     const msg = messages[0];
     const size = smallPhotoSize(msg.photo);
+    if (size && size.type && cacheKey) thumbTypeCache.set(cacheKey, size.type);
     let bytes = null;
     if (size) {
       try {
@@ -690,6 +719,8 @@ function buildMetadata(v) {
       fileRef: v.thumb_file_ref,
       size: v.thumb_size,
       msgId: v.thumb_msg_id || null,
+      // Telegram's size label ('m', 'x', …): the poster is read straight from it.
+      thumbType: v.thumbType || "",
     } : null,
   };
 }
