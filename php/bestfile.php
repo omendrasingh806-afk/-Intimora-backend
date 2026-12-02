@@ -139,9 +139,31 @@ function bestfile_get_cdn_url($downloadLink) {
     return bestfile_signed_url($link);
 }
 
-// Same answer as bestfile_get_cdn_url(); kept so callers read as a pair.
+// A resolved direct link is a signed URL that stays valid for an hour. Keeping
+// it on disk for a few minutes lets a list answer without any network call and
+// lets a play start with a redirect instead of a scrape.
+const BESTFILE_LINK_TTL = 600;
+
+function bestfile_cached_link($downloadLink) {
+    if (!function_exists('fc_get')) return '';
+    $hit = fc_get('bf_direct_' . md5((string) $downloadLink), BESTFILE_LINK_TTL);
+    return is_string($hit) ? $hit : '';
+}
+
+function bestfile_remember_link($downloadLink, $url) {
+    if ($url !== '' && function_exists('fc_set')) {
+        fc_set('bf_direct_' . md5((string) $downloadLink), (string) $url);
+    }
+}
+
+// Direct link for one page link: the disk copy when it is fresh, otherwise a
+// fresh scrape that is remembered for the next caller.
 function bestfile_direct_link($downloadLink) {
-    return bestfile_get_cdn_url($downloadLink);
+    $cached = bestfile_cached_link($downloadLink);
+    if ($cached !== '') return $cached;
+    $url = bestfile_get_cdn_url($downloadLink);
+    if ($url !== '') bestfile_remember_link($downloadLink, $url);
+    return $url;
 }
 
 /**
@@ -155,8 +177,35 @@ function bestfile_get_cdn_urls(array $downloadLinks, $budgetSeconds = 50.0) {
     foreach (array_unique(array_map('strval', $downloadLinks)) as $link) {
         if ($link === '') continue;
         if (microtime(true) >= $deadline) break;
-        $url = bestfile_get_cdn_url($link);
+        $url = bestfile_direct_link($link);
         if ($url !== '') $out[$link] = $url;
     }
     return $out;
+}
+
+// Links a listing could not answer from disk. They are resolved after the
+// response has already left the server, so a first visit never waits for a
+// scrape; the next request finds them cached.
+function bestfile_queue_links(array $downloadLinks) {
+    if (empty($downloadLinks)) return;
+    if (!isset($GLOBALS['bf_queued_links']) || !is_array($GLOBALS['bf_queued_links'])) {
+        $GLOBALS['bf_queued_links'] = [];
+    }
+    foreach ($downloadLinks as $link) {
+        if (!is_string($link) || $link === '') continue;
+        if (!in_array($link, $GLOBALS['bf_queued_links'], true)) $GLOBALS['bf_queued_links'][] = $link;
+    }
+}
+
+function bestfile_resolve_queued_links($budgetSeconds = 20.0) {
+    $links = $GLOBALS['bf_queued_links'] ?? [];
+    $GLOBALS['bf_queued_links'] = [];
+    if (empty($links)) return;
+    $deadline = microtime(true) + $budgetSeconds;
+    foreach ($links as $link) {
+        if (microtime(true) >= $deadline) break;
+        if (bestfile_cached_link($link) !== '') continue;
+        $url = bestfile_get_cdn_url($link);
+        if ($url !== '') bestfile_remember_link($link, $url);
+    }
 }

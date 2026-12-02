@@ -488,9 +488,10 @@ function public_with_direct_links(array $pub, $resolved = null) {
     return $pub;
 }
 
-// Resolve the BestFile page link of every video in a list. Trailers keep their
-// page link here: asking for one fresh direct link per card already costs the
-// host a couple of seconds per item.
+// Resolve the BestFile page link of every video in a list. Only links already
+// resolved on this host are attached: a scrape per card made the first page
+// seconds late, and playing resolves its own link anyway. Whatever is missing
+// is resolved after the response left the server and cached for the next call.
 function public_list_with_direct_links(array $videos) {
     $links = [];
     foreach ($videos as $v) {
@@ -503,7 +504,16 @@ function public_list_with_direct_links(array $videos) {
             if ($trailer !== '') $links[] = $trailer;
         }
     }
-    $resolved = $links ? bestfile_get_cdn_urls($links) : [];
+
+    $resolved = [];
+    $missing = [];
+    foreach (array_unique($links) as $link) {
+        $cached = bestfile_cached_link($link);
+        if ($cached !== '') $resolved[$link] = $cached;
+        else $missing[] = $link;
+    }
+    bestfile_queue_links($missing);
+
     return array_map(function ($v) use ($resolved) {
         return public_with_direct_links($v, $resolved);
     }, $videos);
@@ -537,6 +547,7 @@ if ($path === '/api/videos' && $method === 'GET') {
 
     after_response(function () use ($metas) {
         warm_thumbs($metas, 3);
+        bestfile_resolve_queued_links();
     });
     json_ok(['videos' => $videos, 'nextCursor' => $nextCursor]);
 }
@@ -562,6 +573,9 @@ if ($path === '/api/search' && $method === 'GET') {
     if ($uid === '') {
         public_cache(15);
     }
+    after_response(function () {
+        bestfile_resolve_queued_links();
+    });
     json_ok(['videos' => $videos, 'nextCursor' => null]);
 }
 
@@ -702,7 +716,7 @@ if (preg_match('#^/api/videos/([^/]+)/stream$#', $path, $m) && ($method === 'GET
         ? (string) ($video['trailer']['bestfile']['download_link'] ?? '')
         : (string) ($video['bestfile']['download_link'] ?? '');
     if ($bfLink) {
-        $cdnUrl = bestfile_get_cdn_url($bfLink);
+        $cdnUrl = bestfile_direct_link($bfLink);
         if ($cdnUrl) {
             http_response_code(302);
             header('Location: ' . $cdnUrl);
