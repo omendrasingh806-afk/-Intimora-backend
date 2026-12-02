@@ -376,7 +376,12 @@ app.get("/api/videos/:id/thumbnail", async (req, res) => {
     res.set("ETag", etag);
     res.set("Cache-Control", "public, max-age=604800, s-maxage=604800, stale-while-revalidate=604800, immutable");
     res.set("Cross-Origin-Resource-Policy", "cross-origin");
-    res.set("Vary", "Origin");
+    // A poster is public and identical for every site. Echoing the caller's origin
+    // made the CDN keep one copy per origin (Vary: Origin), so the first visitor
+    // from each one paid for a fresh Telegram read; `*` is one copy for everyone
+    // and still satisfies an <img crossOrigin="anonymous">.
+    res.set("Access-Control-Allow-Origin", "*");
+    res.removeHeader("Vary");
     if (req.headers["if-none-match"] === etag) return res.status(304).end();
 
     const streamFormat = store.toStreamFormat(v);
