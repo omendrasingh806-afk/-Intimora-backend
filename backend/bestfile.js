@@ -64,17 +64,73 @@ const BROWSER_HEADERS = {
 // way to change it, and that address is the whole reason bestfile.io answers with
 // a managed challenge. The only way to change it is to leave from somewhere else:
 // BESTFILE_PROXY_URL (http:// or https://, optional user:pass) tunnels every
-// BestFile call through a host with a clean IP. Unset, calls go out exactly as
-// before, so a platform without a proxy keeps working the way it did.
-const BF_PROXY = String(process.env.BESTFILE_PROXY_URL || "").trim();
+// BestFile call through a host with a clean IP; BESTFILE_PROXY_LIST takes several
+// of them. When neither is set the built-in pool below is used, so a Vercel or
+// Render deployment scrapes without any extra configuration. One scrape always
+// runs page -> create -> redirect through a single proxy, and when that proxy
+// fails the next one is tried instead of giving up and streaming from Telegram.
+function normalizeProxy(value) {
+  const v = String(value || "").trim();
+  if (!v) return "";
+  return /^https?:\/\//i.test(v) ? v : "http://" + v;
+}
 
-function proxyTunnel(host, port) {
+function splitProxies(value) {
+  return String(value || "")
+    .split(/[\s,]+/)
+    .map(normalizeProxy)
+    .filter(Boolean);
+}
+
+// Public CONNECT proxies that answered the whole bestfile.io chain (page, create
+// and the B2 redirect) when they were checked. They come and go, which is why a
+// failure only parks one: the rest of the pool is tried on the next attempt.
+const BF_PROXY_BUILTIN = [
+  "http://103.130.61.61:8081",
+  "http://103.237.102.191:11111",
+];
+
+const PROXY_POOL = [...new Set([
+  ...splitProxies(process.env.BESTFILE_PROXY_URL),
+  ...splitProxies(process.env.BESTFILE_PROXY_LIST),
+  ...BF_PROXY_BUILTIN.map(normalizeProxy),
+])];
+if (!PROXY_POOL.length) PROXY_POOL.push(""); // direct, exactly as before
+
+let activeProxy = PROXY_POOL[0];
+const PROXY_PARK_MS = Math.max(60000, Number(process.env.BESTFILE_PROXY_PARK_MS) || 10 * 60 * 1000);
+const proxyParkedUntil = new Map();
+
+function proxyLabel(proxy) {
+  if (!proxy) return "direct";
+  try {
+    const u = new URL(proxy);
+    return u.hostname + (u.port ? ":" + u.port : "");
+  } catch {
+    return "proxy";
+  }
+}
+
+// The proxies to try for one scrape, best-known first: the last one that worked
+// comes first, proxies parked after a failure come last, and a single-proxy pool
+// stays single.
+function proxyAttempts(max) {
+  const now = Date.now();
+  const live = PROXY_POOL.filter((p) => !(proxyParkedUntil.get(p) > now));
+  const order = live.length ? live : PROXY_POOL.slice();
+  const start = Math.max(0, order.indexOf(activeProxy));
+  const out = [];
+  for (let i = 0; i < order.length && out.length < max; i++) out.push(order[(start + i) % order.length]);
+  return out;
+}
+
+function proxyTunnel(proxy, host, port) {
   return new Promise((resolve, reject) => {
     let p;
     try {
-      p = new URL(BF_PROXY);
+      p = new URL(proxy);
     } catch {
-      reject(new Error("BESTFILE_PROXY_URL is not a valid URL"));
+      reject(new Error("BestFile proxy is not a valid URL"));
       return;
     }
     const secure = p.protocol === "https:";
@@ -109,7 +165,7 @@ function proxyTunnel(host, port) {
 }
 
 // Raw request to any host. Always resolves/rejects within REQ_TIMEOUT_MS.
-async function rawRequest(urlStr, { method = "GET", headers = {}, body = null } = {}) {
+async function rawRequest(urlStr, { method = "GET", headers = {}, body = null, proxy = activeProxy } = {}) {
   const u = new URL(urlStr);
   const mod = u.protocol === "http:" ? http : https;
   const finalHeaders = { ...BROWSER_HEADERS, ...headers };
@@ -123,11 +179,11 @@ async function rawRequest(urlStr, { method = "GET", headers = {}, body = null } 
     timeout: REQ_TIMEOUT_MS,
     family: 4,
   };
-  if (BF_PROXY) {
+  if (proxy) {
     // One tunnel per hop: a CONNECT socket belongs to a single host, and the
     // redirect chain crosses bestfile.io -> Backblaze anyway.
     const port = Number(u.port || (u.protocol === "http:" ? 80 : 443));
-    const socket = await proxyTunnel(u.hostname, port);
+    const socket = await proxyTunnel(proxy, u.hostname, port);
     options.createConnection =
       u.protocol === "http:" ? () => socket : () => tls.connect({ socket, servername: u.hostname });
   } else {
@@ -155,13 +211,13 @@ async function rawRequest(urlStr, { method = "GET", headers = {}, body = null } 
 
 // Follow the BestFile redirect chain (bestfile.io -> Backblaze B2) and return the
 // first URL that actually serves bytes. Node's https does not follow redirects.
-async function bfResolveFinalUrl(link, jar, maxHops = 6) {
+async function bfResolveFinalUrl(link, jar, proxy, maxHops = 6) {
   let url = link;
   for (let i = 0; i < maxHops; i++) {
     const headers = { Range: "bytes=0-0" };
     const cookie = cookieHeader(jar);
     if (cookie) headers.Cookie = cookie;
-    const r = await rawRequest(url, { method: "GET", headers });
+    const r = await rawRequest(url, { method: "GET", headers, proxy });
     const loc = r.headers && r.headers.location ? String(r.headers.location) : "";
     if (r.status >= 300 && r.status < 400 && loc) {
       const next = new URL(loc, url).toString();
@@ -178,10 +234,11 @@ async function bfResolveFinalUrl(link, jar, maxHops = 6) {
 }
 
 // The page's own session: its CSRF token and the cookies that go with it.
-async function bfPageSession(pageId) {
+async function bfPageSession(pageId, proxy) {
   const jar = {};
   const r = await rawRequest(`https://${BF_HOST}/en/${encodeURIComponent(pageId)}/file`, {
     headers: { Accept: "text/html" },
+    proxy,
   });
   storeCookies(jar, r.headers["set-cookie"]);
   const csrf = csrfFrom(r.body);
@@ -189,9 +246,10 @@ async function bfPageSession(pageId) {
   return { jar, csrf };
 }
 
-async function bfCreateLink(pageId, { jar, csrf }) {
+async function bfCreateLink(pageId, { jar, csrf }, proxy) {
   const r = await rawRequest(`https://${BF_HOST}/${encodeURIComponent(pageId)}/download/create`, {
     method: "POST",
+    proxy,
     headers: {
       Cookie: cookieHeader(jar),
       "X-CSRF-TOKEN": csrf,
@@ -276,29 +334,53 @@ async function bfGetCdnUrl(downloadLink, { fresh = false, budgetMs = TOTAL_BUDGE
   }
 }
 
-async function bfGetCdnUrlInner(downloadLink, fresh = false) {
+// One scrape through one proxy: the page session, the create call and the
+// redirect chain all leave from the same address, because Cloudflare's cookie is
+// tied to the connection that earned it.
+async function bfResolvePage(pageId, proxy) {
   try {
-    const pageId = pageIdOf(downloadLink);
-    if (!pageId) return null;
-
-    const session = await bfPageSession(pageId);
+    const session = await bfPageSession(pageId, proxy);
     if (!session) return null;
 
-    let link = await bfCreateLink(pageId, session);
+    let link = await bfCreateLink(pageId, session, proxy);
     if (!link) {
       // A stale page session answers 419; one fresh page is enough to retry.
-      const retry = await bfPageSession(pageId);
+      const retry = await bfPageSession(pageId, proxy);
       if (!retry) return null;
-      link = await bfCreateLink(pageId, retry);
+      link = await bfCreateLink(pageId, retry, proxy);
       if (!link) return null;
       session.jar = retry.jar;
     }
 
-    return await bfResolveFinalUrl(link, session.jar);
+    return await bfResolveFinalUrl(link, session.jar, proxy);
   } catch (e) {
     console.error("bfGetCdnUrl error:", e.message);
     return null;
   }
+}
+
+async function bfGetCdnUrlInner(downloadLink, fresh = false) {
+  const pageId = pageIdOf(downloadLink);
+  if (!pageId) return null;
+
+  const attempts = proxyAttempts(Math.min(4, PROXY_POOL.length));
+  for (let i = 0; i < attempts.length; i++) {
+    const proxy = attempts[i];
+    activeProxy = proxy;
+    const url = await bfResolvePage(pageId, proxy);
+    if (url) {
+      proxyParkedUntil.delete(proxy);
+      return url;
+    }
+    proxyParkedUntil.set(proxy, Date.now() + PROXY_PARK_MS);
+    if (i + 1 < attempts.length) {
+      console.warn(
+        "BestFile: " + proxyLabel(proxy) + " failed for " + pageId + ", trying " + proxyLabel(attempts[i + 1])
+      );
+    }
+  }
+  console.warn("BestFile: no proxy could resolve " + pageId + " (pool of " + PROXY_POOL.length + ")");
+  return null;
 }
 
 // What exactly Cloudflare answered: the challenge scripts name their own type
@@ -335,16 +417,22 @@ function challengeFingerprint(r) {
 // the create call and the redirect chain are each reported with its own status.
 // Only a bestfile page id is accepted, so this cannot be used to fetch anything
 // else.
-async function bfProbe(pageId) {
+async function bfProbe(pageId, proxyOverride) {
   const id = String(pageId || "").replace(/[^A-Za-z0-9_-]/g, "");
-  const out = { id, egress: BF_PROXY ? "proxy" : "direct", steps: [] };
+  const proxy = proxyOverride === undefined ? activeProxy : normalizeProxy(proxyOverride);
+  const out = {
+    id,
+    egress: proxy ? "proxy:" + proxyLabel(proxy) : "direct",
+    pool: PROXY_POOL.length,
+    steps: [],
+  };
   if (!id) return out;
   const started = Date.now();
   const step = (name, extra) => out.steps.push({ step: name, ms: Date.now() - started, ...extra });
 
   let session = null;
   try {
-    const r = await rawRequest(`https://${BF_HOST}/en/${encodeURIComponent(id)}/file`, { headers: { Accept: "text/html" } });
+    const r = await rawRequest(`https://${BF_HOST}/en/${encodeURIComponent(id)}/file`, { headers: { Accept: "text/html" }, proxy });
     const title = (r.body.match(/<title>([^<]*)</) || [])[1] || "";
     const csrf = csrfFrom(r.body);
     session = { jar: {}, csrf };
@@ -366,6 +454,7 @@ async function bfProbe(pageId) {
   try {
     const r = await rawRequest(`https://${BF_HOST}/${encodeURIComponent(id)}/download/create`, {
       method: "POST",
+      proxy,
       headers: {
         Cookie: cookieHeader(session.jar),
         "X-CSRF-TOKEN": session.csrf,
@@ -385,7 +474,7 @@ async function bfProbe(pageId) {
   }
 
   try {
-    const final = await bfResolveFinalUrl(link, session.jar);
+    const final = await bfResolveFinalUrl(link, session.jar, proxy);
     step("redirect", { final: final ? new URL(final).hostname : null });
   } catch (e) {
     step("redirect", { error: e.message });
