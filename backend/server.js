@@ -16,6 +16,24 @@ const phpProxy = require("./phpProxy");
 // ---- Firebase Auth — token verification via REST API (no service account key needed) ----
 const FIREBASE_API_KEY = process.env.FIREBASE_API_KEY;
 
+// A browser sends the same token on every call of one session (the catalogue, a
+// detail, the account). Verifying it with Google each time put a network round
+// trip in front of every answer, so the verified uid is remembered per instance
+// for a few minutes: the first call pays for the check, the rest are instant.
+const TOKEN_UID_TTL_MS = 5 * 60 * 1000;
+const tokenUids = new Map(); // token -> { uid, email, at }
+function cachedTokenUid(token) {
+  const hit = tokenUids.get(token);
+  if (!hit) return null;
+  if (Date.now() - hit.at > TOKEN_UID_TTL_MS) { tokenUids.delete(token); return null; }
+  return hit;
+}
+function rememberTokenUid(token, uid, email) {
+  // A long-lived instance must not keep every token it ever saw.
+  if (tokenUids.size > 500) tokenUids.clear();
+  tokenUids.set(token, { uid, email: email || "", at: Date.now() });
+}
+
 async function verifyFirebaseToken(token) {
   if (!FIREBASE_API_KEY) throw new Error("FIREBASE_API_KEY not set");
   const res = await fetch(
@@ -39,8 +57,15 @@ async function auth(req, res, next) {
     return res.status(401).json({ ok: false, error: "No auth token" });
   }
   const token = header.split(" ")[1];
+  const known = cachedTokenUid(token);
+  if (known) {
+    req.userId = known.uid;
+    req.userEmail = known.email;
+    return next();
+  }
   try {
     const decoded = await verifyFirebaseToken(token);
+    rememberTokenUid(token, decoded.localId || "", decoded.email || "");
     req.userId = decoded.localId;
     req.userEmail = decoded.email || "";
     next();
@@ -57,9 +82,14 @@ async function optionalUid(req) {
   if (viewer) return viewer;
   const header = req.headers.authorization || "";
   if (!header.startsWith("Bearer ")) return "";
+  const token = header.split(" ")[1];
+  const known = cachedTokenUid(token);
+  if (known) return known.uid;
   try {
-    const decoded = await verifyFirebaseToken(header.split(" ")[1]);
-    return decoded.localId || "";
+    const decoded = await verifyFirebaseToken(token);
+    const uid = decoded.localId || "";
+    if (uid) rememberTokenUid(token, uid, decoded.email || "");
+    return uid;
   } catch { return ""; }
 }
 
@@ -179,7 +209,7 @@ function publicVideo(v) {
 // the file's page, and the signed CDN URL behind it expires. It is resolved
 // again for each response (never from an earlier answer) and keeps the page
 // link as `page_url` when BestFile does not answer.
-async function withDirectLinks(videos, { trailers = "premium" } = {}) {
+async function withDirectLinks(videos, { trailers = "premium", budgetMs } = {}) {
   return Promise.all((videos || []).map(async (v) => {
     if (!v || typeof v !== "object") return v;
     const page = v.bestfile && v.bestfile.download_link;
@@ -191,10 +221,10 @@ async function withDirectLinks(videos, { trailers = "premium" } = {}) {
     // A listing must not wait for a scrape per video: each one keeps running in
     // the background and lands in the link cache, so the play request after the
     // tap is answered from there.
-    const budgetMs = trailers === "all" ? undefined : 1500;
+    const budget = budgetMs !== undefined ? budgetMs : (trailers === "all" ? undefined : 1500);
     const [direct, trailerDirect] = await Promise.all([
-      page ? bestfile.bfGetCdnUrl(page, { budgetMs }) : null,
-      wantsTrailer ? bestfile.bfGetCdnUrl(trailerPage, { budgetMs }) : null,
+      page ? bestfile.bfGetCdnUrl(page, { budgetMs: budget }) : null,
+      wantsTrailer ? bestfile.bfGetCdnUrl(trailerPage, { budgetMs: budget }) : null,
     ]);
     if (direct && v.bestfile) {
       v.bestfile.page_url = page;
@@ -317,7 +347,10 @@ app.get("/api/videos", async (req, res) => {
     // The visitor lookup and the catalogue read need nothing from each other, so
     // a signed-in request no longer waits for the two of them one after another.
     const [metas, uid] = await Promise.all([store.listVideos(cursor, limit), optionalUid(req)]);
-    const videos = await withDirectLinks(await Promise.all(metas.map((m) => premium.shapeVideo(publicVideo(m), m, uid))));
+    // A listing answers at once: a link already resolved on this instance is
+    // attached, and the rest keep resolving behind the response for the play
+    // request. Waiting on a scrape per video is what made the first page late.
+    const videos = await withDirectLinks(await Promise.all(metas.map((m) => premium.shapeVideo(publicVideo(m), m, uid))), { budgetMs: 80 });
     // A short page is the end, and the cursor must not repeat the last item's
     // timestamp forever (the list would never finish loading).
     const nextCursor = videos.length >= limit ? metas[metas.length - 1].createdAt : null;
@@ -333,7 +366,7 @@ app.get("/api/search", async (req, res) => {
     if (!q) return ok(res, { videos: [], nextCursor: null });
     const limit = Math.min(parseInt(req.query.limit, 10) || 12, 50);
     const [metas, uid] = await Promise.all([store.searchVideos(q), optionalUid(req)]);
-    const videos = await withDirectLinks(await Promise.all(metas.slice(0, limit).map((m) => premium.shapeVideo(publicVideo(m), m, uid))));
+    const videos = await withDirectLinks(await Promise.all(metas.slice(0, limit).map((m) => premium.shapeVideo(publicVideo(m), m, uid))), { budgetMs: 80 });
     cacheListing(req, res, 30);
     ok(res, { videos, nextCursor: null });
   } catch (e) { fail(res, e.message, 500); }
