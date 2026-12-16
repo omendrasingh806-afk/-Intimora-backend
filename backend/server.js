@@ -457,9 +457,13 @@ app.get("/api/videos/:id/stream", async (req, res) => {
     }
     const source = kind === "trailer" ? (v.trailer || {}) : v;
     const bf = kind === "trailer" ? (source.bestfile || null) : v.bestfile;
+    // A player whose CDN link failed asks for the byte stream itself: that call
+    // must go straight to Telegram, otherwise a dead BestFile link would just be
+    // handed back as another redirect to the same broken file.
+    const skipBestFile = req.query.source === "telegram";
 
     // --- BestFile first: if the file has a BestFile link, redirect to its CDN ---
-    if (bf && bf.download_link) {
+    if (!skipBestFile && bf && bf.download_link) {
       let cdnUrl = null;
       try {
         // A cached link answers at once. A cold one gets this budget and then

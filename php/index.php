@@ -712,10 +712,13 @@ if (preg_match('#^/api/videos/([^/]+)/stream$#', $path, $m) && ($method === 'GET
     }
 
     // --- BestFile first: if the file has a BestFile link, redirect to its CDN ---
+    // `source=telegram` is the player's fallback after a CDN link failed: that
+    // request must go straight to Telegram instead of being redirected back to
+    // the same broken link.
     $bfLink = $kind === 'trailer'
         ? (string) ($video['trailer']['bestfile']['download_link'] ?? '')
         : (string) ($video['bestfile']['download_link'] ?? '');
-    if ($bfLink) {
+    if ($bfLink && ($_GET['source'] ?? '') !== 'telegram') {
         $cdnUrl = bestfile_direct_link($bfLink);
         if ($cdnUrl) {
             http_response_code(302);
