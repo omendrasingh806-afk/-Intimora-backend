@@ -421,7 +421,18 @@ app.get("/api/videos/:id/thumbnail", async (req, res) => {
     if (req.headers["if-none-match"] === etag) return res.status(304).end();
 
     const streamFormat = store.toStreamFormat(v);
-    const img = await tg.fetchThumbnail(streamFormat);
+    // A cold function pays a full Telegram handshake for a poster (6-8 s), and
+    // every edge location does that again for its first visitor. The PHP hosts
+    // keep thumbnails on disk after their first read, so ask them first: the
+    // answer is usually under a second and this host caches it at the edge.
+    // Telegram stays the fallback when the PHP host is down or slow.
+    let img = null;
+    try {
+      const r = await phpProxy.phpFetch(`/api/videos/${encodeURIComponent(v.id)}/thumbnail`, { timeout: 7000 });
+      const type = String(r.headers["content-type"] || "").toLowerCase();
+      if (r.status === 200 && type.startsWith("image/") && r.body && r.body.length) img = r.body;
+    } catch { /* fall back to Telegram below */ }
+    if (!img) img = await tg.fetchThumbnail(streamFormat);
     if (!img) return fail(res, "No thumbnail", 404);
     res.set("Content-Type", "image/jpeg");
     res.send(img);

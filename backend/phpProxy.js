@@ -66,14 +66,14 @@ function solveChallenge(html) {
 }
 
 async function refreshCookie(origin) {
-  const r = await request(origin + "/api/health", { headers: { "User-Agent": UA, Accept: "*/*" } });
+  const r = await request(origin + "/api/health", { headers: { "User-Agent": UA, Accept: "*/*" }, timeout: 8000 });
   const token = solveChallenge(r.body.toString("utf-8"));
   if (!token) throw new Error("Could not solve the hosting security challenge");
   cookie = { host: origin, value: token, exp: Date.now() + COOKIE_TTL_MS };
   return token;
 }
 
-async function phpFetch(pathQuery, { method = "GET", headers = {}, body = null, origin = DEFAULT_HOST } = {}) {
+async function phpFetch(pathQuery, { method = "GET", headers = {}, body = null, origin = DEFAULT_HOST, timeout } = {}) {
   const url = origin + (pathQuery.startsWith("/") ? pathQuery : "/" + pathQuery);
   const outHeaders = { "User-Agent": UA, Accept: "*/*", ...headers };
 
@@ -82,12 +82,12 @@ async function phpFetch(pathQuery, { method = "GET", headers = {}, body = null, 
   }
 
   outHeaders.Cookie = "__test=" + cookie.value;
-  let res = await request(url, { method, headers: outHeaders, body });
+  let res = await request(url, { method, headers: outHeaders, body, ...(timeout ? { timeout } : {}) });
 
   if (isChallenge(res)) {
     await refreshCookie(origin);
     outHeaders.Cookie = "__test=" + cookie.value;
-    res = await request(url, { method, headers: outHeaders, body });
+    res = await request(url, { method, headers: outHeaders, body, ...(timeout ? { timeout } : {}) });
   }
   return res;
 }
