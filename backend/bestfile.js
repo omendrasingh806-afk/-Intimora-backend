@@ -12,6 +12,14 @@ const http = require("http");
 const tls = require("tls");
 
 const BF_HOST = "bestfile.io";
+
+// Cloudflare challenges requests from cloud hosts (Vercel, Render) with a 403
+// "Just a moment..." page, so the scrape never reaches BestFile from there. The
+// origin server behind Cloudflare (Namecheap hosting) answers the same page,
+// create call and redirect chain directly when it is addressed by IP with the
+// bestfile.io name in Host and TLS SNI. BESTFILE_ORIGIN_IP overrides the address
+// if it ever moves; when the origin cannot answer, the normal path is tried.
+const BF_ORIGIN_IP = String(process.env.BESTFILE_ORIGIN_IP || "66.29.138.109").trim();
 const BF_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36";
 
@@ -191,6 +199,14 @@ async function rawRequest(urlStr, { method = "GET", headers = {}, body = null, p
     timeout: REQ_TIMEOUT_MS,
     family: 4,
   };
+  if (!proxy && BF_ORIGIN_IP && u.hostname === BF_HOST) {
+    // Host and SNI stay bestfile.io (certificate and routing match); only the
+    // address that is dialled is the origin behind Cloudflare.
+    options.lookup = (hostname, opts, cb) => {
+      if (opts && opts.all) return cb(null, [{ address: BF_ORIGIN_IP, family: 4 }]);
+      return cb(null, BF_ORIGIN_IP, 4);
+    };
+  }
   if (proxy) {
     // One tunnel per hop: a CONNECT socket belongs to a single host, and the
     // redirect chain crosses bestfile.io -> Backblaze anyway.
