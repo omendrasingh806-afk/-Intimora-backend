@@ -733,6 +733,10 @@ if (preg_match('#^/api/videos/([^/]+)/stream$#', $path, $m) && ($method === 'GET
 
     $stream = store_to_stream_format($video, $kind);
     $fileSize = (int) $stream['tg_size'];
+    // `download=1` asks for the bytes as a file instead of inline playback.
+    $downloadMode = (($_GET['download'] ?? '') === '1');
+    $downloadName = (preg_replace('/[^A-Za-z0-9._-]+/', '_', (string) ($video['title'] ?? $m[1])) ?: (string) $m[1]) . '.mp4';
+    $disposition = $downloadMode ? 'attachment; filename="' . $downloadName . '"' : 'inline';
 
     if ($fileSize <= 0) {
         json_fail('Video size unknown', 500);
@@ -827,7 +831,7 @@ if (preg_match('#^/api/videos/([^/]+)/stream$#', $path, $m) && ($method === 'GET
             header('Content-Type: ' . ($stream['tg_mime'] ?: 'video/mp4'));
             header('Accept-Ranges: bytes');
             header('Content-Length: ' . strlen($chunk));
-            header('Content-Disposition: inline');
+            header('Content-Disposition: ' . $disposition);
             header('Cache-Control: public, max-age=3600');
             header('Vary: Origin, Range');
             header('Cross-Origin-Resource-Policy: cross-origin');
@@ -845,7 +849,7 @@ if (preg_match('#^/api/videos/([^/]+)/stream$#', $path, $m) && ($method === 'GET
     header('Content-Type: ' . ($stream['tg_mime'] ?: 'video/mp4'));
     header('Accept-Ranges: bytes');
     header('Content-Length: ' . ($end - $start + 1));
-    header('Content-Disposition: inline');
+    header('Content-Disposition: ' . $disposition);
     header('Cache-Control: public, max-age=3600');
     header('Vary: Origin, Range');
     header('Cross-Origin-Resource-Policy: cross-origin');

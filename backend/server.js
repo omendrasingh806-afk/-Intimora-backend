@@ -472,6 +472,10 @@ app.get("/api/videos/:id/stream", async (req, res) => {
     // must go straight to Telegram, otherwise a dead BestFile link would just be
     // handed back as another redirect to the same broken file.
     const skipBestFile = req.query.source === "telegram";
+    // `download=1` asks for the bytes as a file instead of inline playback.
+    const downloadMode = req.query.download === "1";
+    const downloadName = ((v.title || v.id || "video").replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 70) || v.id || "video") + ".mp4";
+    const disposition = downloadMode ? `attachment; filename="${downloadName}"` : "inline";
 
     // --- BestFile first: if the file has a BestFile link, redirect to its CDN ---
     if (!skipBestFile && bf && bf.download_link) {
@@ -565,6 +569,7 @@ app.get("/api/videos/:id/stream", async (req, res) => {
             "Accept-Ranges": "bytes",
             "Content-Length": totalBytes,
             "Content-Range": `bytes 0-${totalBytes - 1}/${fileSize}`,
+            "Content-Disposition": disposition,
             "Cache-Control": "public, max-age=3600",
             "Vary": "Origin, Range",
             "Cross-Origin-Resource-Policy": "cross-origin",
@@ -584,7 +589,7 @@ app.get("/api/videos/:id/stream", async (req, res) => {
       "Content-Type": streamFormat.tg_mime || "video/mp4",
       "Accept-Ranges": "bytes",
       "Content-Length": end - start + 1,
-      "Content-Disposition": "inline",
+      "Content-Disposition": disposition,
       "Cache-Control": "public, max-age=3600",
       "Vary": "Origin, Range",
       "Cross-Origin-Resource-Policy": "cross-origin",
