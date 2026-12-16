@@ -20,12 +20,10 @@
 // php: true  → is server par PHP bhi chal raha hai
 // php: false → sirf Node API, PHP nahi
 const SERVERS = [
-  // First on purpose: this is the persistent Render service that owns the one
-  // Telegram MTProto session (see render.yaml). It is checked and tried before
-  // every function host, and its self-ping keeps the free instance awake.
-  { url: "https://intimora-backend-pumn.onrender.com", php: false }, // Node API (session owner)
+  // The Render service is suspended by its owner (it answers 503 "Service
+  // Suspended" to every call), so it is left out until it is live again.
   { url: "https://intimora-api2.site.je",   php: true  },  // Node API + PHP
-  { url: "http://intimora-api3.site.je",    php: true  },  // Node API + PHP
+  { url: "https://intimora-api3.site.je",   php: true  },  // Node API + PHP
   { url: "https://api-intimora.vercel.app", php: false },  // Node API only
   { url: "https://intimora-api1.vercel.app", php: false },// Node API only
 ];
@@ -35,10 +33,8 @@ const serverHealth = {}; // { url: true/false }
 const failStreaks = {}; // { url: number }
 const suspendedUntil = {}; // { url: timestamp }
 
-// Two cursors on purpose: /api/get-server handing out a URL must not move the
-// forwarding rotation, otherwise the server at the top of the list is skipped
-// for the request that follows it.
-let roundRobinCursor = 0;
+// The forwarding rotation keeps its own cursor; /api/get-server picks at random
+// so a cold isolate cannot pin every visitor to the first server in the list.
 let forwardCursor = 0;
 
 // === Headers to strip ===
@@ -59,15 +55,22 @@ const STRIP_RESPONSE_HEADERS = new Set([
   "x-vercel-upstream",
 ]);
 
+// A PHP host drops clients that do not look like a browser before it answers
+// anything, so every request this worker makes to one has to present a browser.
+const BROWSER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
 // === Get healthy servers ===
 function getHealthyServers() {
   const now = Date.now();
-  // Only a host whose own health check has answered is handed out. A PHP host
-  // behind a hosting browser challenge never answers /api/health, and offering
-  // it made the visitor's next call die with a 520 instead of loading.
+  // A host is out only when a check actually failed (3 strikes) or a request
+  // just broke on it. An isolate that has not run a check yet knows nothing, and
+  // answering 503 to the first visitor of a fresh isolate left them with
+  // "content is temporarily unavailable" until a cron ran — so an unknown host
+  // is offered, and the frontend's own failover covers it if it is really down.
   return SERVERS.filter((s) => {
     if (suspendedUntil[s.url] && suspendedUntil[s.url] > now) return false;
-    return serverHealth[s.url] === true;
+    return serverHealth[s.url] !== false;
   });
 }
 
@@ -86,12 +89,14 @@ function getNextServer() {
 }
 
 // === Health check ===
-async function checkServerHealth(serverUrl) {
+async function checkServerHealth(server) {
+  const serverUrl = server.url;
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 10000);
     const response = await fetch(`${serverUrl}/api/health`, {
       method: "GET",
+      headers: { "User-Agent": BROWSER_UA, Accept: "text/html,application/json;q=0.9,*/*;q=0.8" },
       signal: controller.signal,
     });
     clearTimeout(timeoutId);
@@ -102,7 +107,13 @@ async function checkServerHealth(serverUrl) {
         const data = JSON.parse(text);
         return Boolean(data && data.ok);
       } catch {
-        return false;
+        // A PHP host hides its API behind its own browser check, so a cookie-less
+        // health call is answered with that check page (200 HTML) instead of
+        // JSON. The page itself proves the host is up, and the browser is the
+        // only client that can get past it — which is exactly how the frontend
+        // calls this host, so it must not be marked dead for it.
+        const type = (response.headers.get("content-type") || "").toLowerCase();
+        return server.php === true && type.includes("text/html");
       }
     }
     return false;
@@ -116,7 +127,7 @@ async function healthCheck() {
 
   const results = await Promise.allSettled(
     SERVERS.map(async (s) => {
-      const alive = await checkServerHealth(s.url);
+      const alive = await checkServerHealth(s);
       return { url: s.url, alive };
     })
   );
@@ -162,7 +173,13 @@ function sanitizeResponseHeaders(response, serverUrl) {
   }
   // Add direct server URL header so frontend can use it for media requests
   headers.set("X-Direct-Server-URL", serverUrl);
-  headers.set("Access-Control-Allow-Origin", "*");
+  // The hosts answer CORS themselves (origin echo, credentials, exposed range
+  // headers). Overwriting that with `*` broke every credentialed call — a `*`
+  // grant is refused when the request carries cookies — so only a response that
+  // carries no CORS at all gets a permissive one.
+  if (!headers.has("Access-Control-Allow-Origin")) {
+    headers.set("Access-Control-Allow-Origin", "*");
+  }
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
@@ -175,8 +192,12 @@ async function forwardRequest(request, server, bodyBuffer) {
   const incomingUrl = new URL(request.url);
   const targetUrl = new URL(incomingUrl.pathname + incomingUrl.search, serverUrl);
 
+  // A stream's first byte is not a JSON answer: the host has to open the file on
+  // Telegram and read the first range, which takes far longer than 10 seconds on
+  // a cold host. Aborting it here killed plays the host itself answers fine.
+  const isMedia = /^\/api\/videos\/[^/]+\/(?:stream|thumbnail)$/.test(incomingUrl.pathname);
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 10000);
+  const timeoutId = setTimeout(() => controller.abort(), isMedia ? 60_000 : 10_000);
 
   try {
     const hasBody = bodyBuffer !== null && bodyBuffer !== undefined;
@@ -188,9 +209,11 @@ async function forwardRequest(request, server, bodyBuffer) {
       signal: controller.signal,
     });
 
-    // If server returns 404/410 or any 5xx on API routes, mark as dead
+    // Only a 5xx on an API route means the host itself is broken. A 404/410 is
+    // one id's answer: marking the host dead for it suspended a healthy server
+    // for five minutes because a single video had been removed.
     const url = new URL(request.url);
-    if (url.pathname.startsWith("/api/") && (response.status >= 500 || response.status === 404 || response.status === 410)) {
+    if (url.pathname.startsWith("/api/") && response.status >= 500) {
       console.warn(`${serverUrl} returned ${response.status} on ${url.pathname} — marking dead`);
       serverHealth[serverUrl] = false;
       suspendedUntil[serverUrl] = Date.now() + 5 * 60 * 1000;
@@ -245,8 +268,11 @@ async function handleGetServerEndpoint() {
       }
     );
   }
-  const server = healthy[roundRobinCursor % healthy.length];
-  roundRobinCursor++;
+  // A cold isolate starts with the counter at zero, so counting alone would hand
+  // every visitor the first server in the list and leave the PHP hosts unused. A
+  // random healthy pick spreads arrivals over every host, and the `php` flag
+  // travels with it so the frontend picks the right transport.
+  const server = healthy[Math.floor(Math.random() * healthy.length)];
   return new Response(
     JSON.stringify({ ok: true, data: { server: server.url, php: server.php } }),
     {
@@ -281,9 +307,19 @@ async function routeRequest(request) {
     try {
       const response = await forwardRequest(request, server, bodyBuffer);
 
-      // Check if suspended response on API route
-      if (url.pathname.startsWith("/api/") && (response.status >= 500 || response.status === 404 || response.status === 410)) {
+      // A broken host is retried on the next one; a 404 is a real answer for this
+      // id and travels back to the caller instead of being tried everywhere.
+      if (url.pathname.startsWith("/api/") && response.status >= 500) {
         continue; // try next server
+      }
+      // An HTML page on /api/ is never an API answer: a PHP host answers a
+      // cookie-less call with its browser check page, and a suspended host
+      // answers with a "Service Suspended" page (sometimes with status 200).
+      // Either way the next host is tried instead of handing HTML to a JSON caller.
+      const forwardedType = (response.headers.get("content-type") || "").toLowerCase();
+      if (url.pathname.startsWith("/api/") && forwardedType.includes("text/html")) {
+        console.warn(`${serverUrl} answered ${url.pathname} with HTML — trying the next host`);
+        continue;
       }
 
       return response;

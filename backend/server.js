@@ -390,7 +390,10 @@ app.get("/api/videos/:id", async (req, res) => {
 // does not, for a page id only.
 app.get("/api/bestfile-probe", async (req, res) => {
   try {
-    ok(res, await bestfile.bfProbe(req.query.page));
+    // `?proxy=` probes this host's own address; `?proxy=host:port` probes one
+    // egress by itself; omitting it walks what a real resolve would walk.
+    const proxy = req.query.proxy === undefined ? undefined : String(req.query.proxy);
+    ok(res, await bestfile.bfProbe(req.query.page, proxy));
   } catch (e) { fail(res, e.message, 500); }
 });
 
@@ -461,11 +464,12 @@ app.get("/api/videos/:id/stream", async (req, res) => {
       try {
         // A cached link answers at once. A cold one gets this budget and then
         // keeps resolving behind this request, so bytes start immediately and
-        // the next play is a redirect. The scrape leaves through a proxy, which
-        // costs a few seconds, so the budget is wide enough for it to finish
-        // inside one serverless invocation (BESTFILE_STREAM_BUDGET_MS overrides).
+        // the next play is a redirect. The scrape tries this host's own address
+        // first (a few seconds) and only leaves through a proxy when that is
+        // challenged, so the budget covers a direct resolution inside one
+        // serverless invocation (BESTFILE_STREAM_BUDGET_MS overrides).
         cdnUrl = await bestfile.bfGetCdnUrl(bf.download_link, {
-          budgetMs: Math.max(1000, Number(process.env.BESTFILE_STREAM_BUDGET_MS) || 8000),
+          budgetMs: Math.max(1000, Number(process.env.BESTFILE_STREAM_BUDGET_MS) || 15000),
         });
       } catch (e) {
         console.error("bestfile cdn error:", e.message);

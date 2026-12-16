@@ -60,15 +60,15 @@ const BROWSER_HEADERS = {
   "Upgrade-Insecure-Requests": "1",
 };
 
-// Vercel and Render give every function their own datacenter address and offer no
-// way to change it, and that address is the whole reason bestfile.io answers with
-// a managed challenge. The only way to change it is to leave from somewhere else:
-// BESTFILE_PROXY_URL (http:// or https://, optional user:pass) tunnels every
-// BestFile call through a host with a clean IP; BESTFILE_PROXY_LIST takes several
-// of them. When neither is set the built-in pool below is used, so a Vercel or
-// Render deployment scrapes without any extra configuration. One scrape always
-// runs page -> create -> redirect through a single proxy, and when that proxy
-// fails the next one is tried instead of giving up and streaming from Telegram.
+// Vercel and Render give every function their own datacenter address, and such an
+// address can make bestfile.io answer with a managed challenge. So the scrape
+// tries the function's own address FIRST — most hosts can resolve the page and
+// answer in a few seconds — and only leaves through a proxy when that direct
+// attempt is challenged or blocked: BESTFILE_PROXY_URL (http:// or https://,
+// optional user:pass) or BESTFILE_PROXY_LIST. The built-in pool below is the last
+// resort, since public proxies come and go. One scrape runs page -> create ->
+// redirect through a single egress, and when one egress fails the next is tried
+// instead of giving up and streaming from Telegram.
 function normalizeProxy(value) {
   const v = String(value || "").trim();
   if (!v) return "";
@@ -108,7 +108,8 @@ const PROXY_POOL = [...new Set([
 ])];
 if (!PROXY_POOL.length) PROXY_POOL.push(""); // direct, exactly as before
 
-let activeProxy = PROXY_POOL[0];
+// "" is the function's own address: it is attempted before any proxy.
+let activeProxy = "";
 const PROXY_PARK_MS = Math.max(60000, Number(process.env.BESTFILE_PROXY_PARK_MS) || 10 * 60 * 1000);
 const proxyParkedUntil = new Map();
 
@@ -374,7 +375,12 @@ async function bfGetCdnUrlInner(downloadLink, fresh = false) {
   const pageId = pageIdOf(downloadLink);
   if (!pageId) return null;
 
-  const attempts = proxyAttempts(Math.min(4, PROXY_POOL.length));
+  // Direct first, then the proxies. A host whose own address can resolve the page
+  // never pays for a proxy, and a challenged one parks direct so the next play
+  // goes straight to the pool instead of waiting on the same refusal again.
+  const directParked = proxyParkedUntil.get("") > Date.now();
+  const attempts = [...(directParked ? [] : [""]), ...proxyAttempts(Math.min(4, PROXY_POOL.length)).filter(Boolean)];
+  if (!attempts.length) attempts.push("");
   for (let i = 0; i < attempts.length; i++) {
     const proxy = attempts[i];
     activeProxy = proxy;
@@ -430,10 +436,12 @@ function challengeFingerprint(r) {
 // else.
 async function bfProbe(pageId, proxyOverride) {
   const id = String(pageId || "").replace(/[^A-Za-z0-9_-]/g, "");
-  // An explicit proxy is probed alone; otherwise the probe walks the pool the way
-  // a real resolve does, so its answer is what production would have done.
+  // An explicit egress is probed alone (`?proxy=` means the function's own
+  // address); otherwise the probe walks what a real resolve would walk.
   let proxy = proxyOverride === undefined ? activeProxy : normalizeProxy(proxyOverride);
-  const attempts = proxyOverride === undefined ? proxyAttempts(Math.min(4, PROXY_POOL.length)) : [proxy];
+  const attempts = proxyOverride === undefined
+    ? ["", ...proxyAttempts(Math.min(4, PROXY_POOL.length)).filter(Boolean)]
+    : [proxy];
   const out = {
     id,
     egress: proxy ? "proxy:" + proxyLabel(proxy) : "direct",
