@@ -634,7 +634,9 @@ app.post("/api/auth/verify", auth, async (req, res) => {
     if (!user) {
       return ok(res, { exists: false, email: req.userEmail, uid: req.userId });
     }
-    ok(res, { exists: true, user });
+    // Include the collections so the client can show the dashboard from this
+    // one answer instead of asking /api/auth/me right after.
+    ok(res, { exists: true, user: await users.withCollections(user) });
   } catch (e) { fail(res, e.message, 500); }
 });
 
