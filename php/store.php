@@ -1238,6 +1238,7 @@ function store_read_collections($force = false) {
         }
         $data['likedVideos'] = array_values((array) ($data['likedVideos'] ?? []));
         $data['savedVideos'] = array_values((array) ($data['savedVideos'] ?? []));
+        $data['anime'] = is_array($data['anime'] ?? null) ? $data['anime'] : [];
         // A uid should have exactly one record; if an older one is still in the
         // channel, the newest (read first) wins.
         if (isset($records[$data['uid']])) {
@@ -1280,6 +1281,7 @@ function store_write_collection($record) {
         'uid' => (string) $record['uid'],
         'likedVideos' => array_values((array) ($record['likedVideos'] ?? [])),
         'savedVideos' => array_values((array) ($record['savedVideos'] ?? [])),
+        'anime' => is_array($record['anime'] ?? null) ? $record['anime'] : [],
         'updatedAt' => time(),
     ];
     $json = json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
@@ -1310,7 +1312,52 @@ function store_user_with_collections($user) {
     return $user;
 }
 
-function store_toggle_user_like($uid, $videoId) {
+function store_collection_entry_id($entry) {
+    if (is_string($entry)) {
+        return $entry;
+    }
+    return is_array($entry) && is_string($entry['id'] ?? null) ? $entry['id'] : '';
+}
+
+// A list entry is our own catalogue id (a string) or an external/anime entry
+// object (id beside its anime-title / anime-thumbnail metadata).
+function store_collection_change($list, $videoId, $meta = null, $active = null) {
+    $idx = null;
+    foreach ($list as $i => $entry) {
+        if (store_collection_entry_id($entry) === $videoId) {
+            $idx = $i;
+            break;
+        }
+    }
+    $shouldAdd = is_bool($active) ? $active : $idx === null;
+    $next = [];
+    $removed = null;
+    foreach ($list as $i => $entry) {
+        if (store_collection_entry_id($entry) === $videoId) {
+            $removed = $entry;
+            continue;
+        }
+        $next[] = $entry;
+    }
+    if ($shouldAdd) {
+        $clean = null;
+        foreach ([$meta, $removed] as $candidate) {
+            if (!is_array($candidate)) {
+                continue;
+            }
+            $title = is_string($candidate['anime-title'] ?? null) ? trim($candidate['anime-title']) : '';
+            $thumb = is_string($candidate['anime-thumbnail'] ?? null) ? trim($candidate['anime-thumbnail']) : '';
+            if ($title !== '' && $thumb !== '') {
+                $clean = ['anime-title' => mb_substr($title, 0, 200), 'anime-thumbnail' => $thumb];
+                break;
+            }
+        }
+        $next[] = $clean === null ? $videoId : array_merge(['id' => $videoId], $clean);
+    }
+    return [array_values($next), $shouldAdd];
+}
+
+function store_toggle_user_like($uid, $videoId, $meta = null, $active = null) {
     // A toggle is a read-modify-write: never build the new list from a copy
     // that another backend may already have moved on from.
     $age = store_cache_age('collections');
@@ -1323,20 +1370,23 @@ function store_toggle_user_like($uid, $videoId) {
         return null;
     }
 
-    $liked = $collection['likedVideos'];
-    $idx = array_search($videoId, $liked, true);
-    if ($idx !== false) {
-        array_splice($liked, $idx, 1);
-    } else {
-        $liked[] = $videoId;
+    [$liked, $added] = store_collection_change($collection['likedVideos'], $videoId, $meta, $active);
+    $anime = is_array($collection['anime'] ?? null) ? $collection['anime'] : [];
+    if ($added && is_array($meta)) {
+        $anime[$videoId] = $meta;
+    } elseif (!$added && !in_array(true, array_map(function ($e) use ($videoId) {
+        return store_collection_entry_id($e) === $videoId;
+    }, $collection['savedVideos']), true)) {
+        unset($anime[$videoId]);
     }
 
-    $collection['likedVideos'] = array_values($liked);
+    $collection['likedVideos'] = $liked;
+    $collection['anime'] = $anime;
     store_write_collection($collection);
-    return ['liked' => $idx === false, 'likedVideos' => array_values($liked)];
+    return ['liked' => $added, 'likedVideos' => $liked];
 }
 
-function store_toggle_user_save($uid, $videoId) {
+function store_toggle_user_save($uid, $videoId, $meta = null, $active = null) {
     // Same read-modify-write guard as a like.
     $age = store_cache_age('collections');
     if ($age !== null && $age > 3) {
@@ -1348,17 +1398,20 @@ function store_toggle_user_save($uid, $videoId) {
         return null;
     }
 
-    $saved = $collection['savedVideos'];
-    $idx = array_search($videoId, $saved, true);
-    if ($idx !== false) {
-        array_splice($saved, $idx, 1);
-    } else {
-        $saved[] = $videoId;
+    [$saved, $added] = store_collection_change($collection['savedVideos'], $videoId, $meta, $active);
+    $anime = is_array($collection['anime'] ?? null) ? $collection['anime'] : [];
+    if ($added && is_array($meta)) {
+        $anime[$videoId] = $meta;
+    } elseif (!$added && !in_array(true, array_map(function ($e) use ($videoId) {
+        return store_collection_entry_id($e) === $videoId;
+    }, $collection['likedVideos']), true)) {
+        unset($anime[$videoId]);
     }
 
-    $collection['savedVideos'] = array_values($saved);
+    $collection['savedVideos'] = $saved;
+    $collection['anime'] = $anime;
     store_write_collection($collection);
-    return ['saved' => $idx === false, 'savedVideos' => array_values($saved)];
+    return ['saved' => $added, 'savedVideos' => $saved];
 }
 
 function store_get_liked_videos($uid) {

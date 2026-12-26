@@ -167,6 +167,7 @@ async function readCollections() {
     if (!data || data.t !== "likes" || typeof data.uid !== "string") continue;
     data.likedVideos = Array.isArray(data.likedVideos) ? data.likedVideos : [];
     data.savedVideos = Array.isArray(data.savedVideos) ? data.savedVideos : [];
+    data.anime = data.anime && typeof data.anime === 'object' && !Array.isArray(data.anime) ? data.anime : {};
     // A uid should have exactly one record; if an older one is still in the
     // channel, the newest (read first) wins.
     if (records.has(data.uid)) continue;
@@ -204,6 +205,7 @@ async function writeCollection(record) {
     uid: record.uid,
     likedVideos: [...(record.likedVideos || [])],
     savedVideos: [...(record.savedVideos || [])],
+    anime: record.anime && typeof record.anime === 'object' ? record.anime : {},
     updatedAt: Math.floor(Date.now() / 1000),
   };
   const text = JSON.stringify(data);
@@ -222,34 +224,67 @@ async function withCollections(user) {
   return { ...user, likedVideos: collection.likedVideos, savedVideos: collection.savedVideos };
 }
 
+// A list entry is our own catalogue id (a string) or an external/anime entry
+// object carrying its own metadata (id + anime-title + anime-thumbnail).
+function entryId(entry) {
+  if (typeof entry === "string") return entry;
+  return entry && typeof entry === "object" && typeof entry.id === "string" ? entry.id : "";
+}
+function entryMeta(value) {
+  if (!value || typeof value !== "object") return null;
+  const out = {};
+  for (const key of ["anime-title", "anime-thumbnail"]) {
+    if (typeof value[key] === "string" && value[key].trim()) out[key] = value[key].trim().slice(0, key === "anime-title" ? 200 : 2048);
+  }
+  return out["anime-title"] && out["anime-thumbnail"] ? out : null;
+}
+
+function changeList(list, videoId, { active, meta } = {}) {
+  const idx = list.findIndex((entry) => entryId(entry) === videoId);
+  const shouldAdd = typeof active === "boolean" ? active : idx < 0;
+  const next = list.filter((entry) => entryId(entry) !== videoId);
+  if (shouldAdd) {
+    // An anime entry keeps its title and poster beside the id so the account
+    // can draw the card again; the id prefix says it is not one of ours.
+    const clean = entryMeta(meta) || entryMeta(list[idx]);
+    next.push(clean ? { id: videoId, ...clean } : videoId);
+  }
+  return { list: next, active: shouldAdd };
+}
+
 // ---- Toggle like on video ----
-async function toggleLike(uid, videoId) {
+async function toggleLike(uid, videoId, options = {}) {
   const collection = await readCollection(uid);
   if (!collection) return null;
-  const liked = collection.likedVideos;
-  const idx = liked.indexOf(videoId);
-  if (idx >= 0) {
-    liked.splice(idx, 1);
+  const changed = changeList(collection.likedVideos, videoId, options);
+  const anime = { ...(collection.anime || {}) };
+  if (changed.active) {
+    const entry = changed.list.find((item) => entryId(item) === videoId);
+    const meta = entryMeta(entry) || entryMeta(options.meta);
+    if (meta) anime[videoId] = meta;
   } else {
-    liked.push(videoId);
+    delete anime[videoId];
   }
-  await writeCollection({ ...collection, likedVideos: liked });
-  return { liked: idx === -1, likedVideos: liked };
+  await writeCollection({ ...collection, likedVideos: changed.list, anime });
+  return { liked: changed.active, likedVideos: changed.list };
 }
 
 // ---- Toggle save on video ----
-async function toggleSave(uid, videoId) {
+async function toggleSave(uid, videoId, options = {}) {
   const collection = await readCollection(uid);
   if (!collection) return null;
-  const saved = collection.savedVideos;
-  const idx = saved.indexOf(videoId);
-  if (idx >= 0) {
-    saved.splice(idx, 1);
+  const changed = changeList(collection.savedVideos, videoId, options);
+  const anime = { ...(collection.anime || {}) };
+  if (changed.active) {
+    const entry = changed.list.find((item) => entryId(item) === videoId);
+    const meta = entryMeta(entry) || entryMeta(options.meta);
+    if (meta) anime[videoId] = meta;
   } else {
-    saved.push(videoId);
+    const stillLiked = collection.likedVideos.some((entry) => entryId(entry) === videoId);
+    if (!stillLiked) delete anime[videoId];
   }
-  await writeCollection({ ...collection, savedVideos: saved });
-  return { saved: idx === -1, savedVideos: saved };
+  await writeCollection({ ...collection, savedVideos: changed.list, anime });
+  return { saved: changed.active, savedVideos: changed.list };
 }
 
 // ---- Get referral tree ----

@@ -969,11 +969,21 @@ if (preg_match('#^/api/videos/([^/]+)/like$#', $path, $m) && $method === 'POST')
     // it is liked, so the account's liked list can show it again. The id is
     // always the one in the URL; the body only supplies its public facts.
     $body = json_body();
-    if (is_array($body['video'] ?? null)) {
+    $meta = null;
+    if (strpos($videoId, 'anime-') === 0) {
+        $title = is_string($body['anime-title'] ?? null) ? trim($body['anime-title']) : '';
+        $thumb = is_string($body['anime-thumbnail'] ?? null) ? trim($body['anime-thumbnail']) : '';
+        if ($title !== '' && preg_match('#^https://#i', $thumb)) {
+            $meta = ['anime-title' => mb_substr($title, 0, 200), 'anime-thumbnail' => $thumb];
+            store_register_external_video($videoId, ['title' => $meta['anime-title'], 'thumbnailUrl' => $thumb, 'source' => 'anime']);
+        }
+    }
+    if ($meta === null && is_array($body['video'] ?? null)) {
         store_register_external_video($videoId, $body['video']);
     }
+    $active = is_bool($body['active'] ?? null) ? $body['active'] : null;
 
-    $result = store_toggle_user_like($auth['uid'], $videoId);
+    $result = store_toggle_user_like($auth['uid'], $videoId, $meta, $active);
     if ($result === null) {
         json_fail('User not found', 404);
     }
@@ -987,11 +997,21 @@ if (preg_match('#^/api/videos/([^/]+)/save$#', $path, $m) && $method === 'POST')
     $videoId = urldecode($m[1]);
 
     $body = json_body();
-    if (is_array($body['video'] ?? null)) {
+    $meta = null;
+    if (strpos($videoId, 'anime-') === 0) {
+        $title = is_string($body['anime-title'] ?? null) ? trim($body['anime-title']) : '';
+        $thumb = is_string($body['anime-thumbnail'] ?? null) ? trim($body['anime-thumbnail']) : '';
+        if ($title !== '' && preg_match('#^https://#i', $thumb)) {
+            $meta = ['anime-title' => mb_substr($title, 0, 200), 'anime-thumbnail' => $thumb];
+            store_register_external_video($videoId, ['title' => $meta['anime-title'], 'thumbnailUrl' => $thumb, 'source' => 'anime']);
+        }
+    }
+    if ($meta === null && is_array($body['video'] ?? null)) {
         store_register_external_video($videoId, $body['video']);
     }
+    $active = is_bool($body['active'] ?? null) ? $body['active'] : null;
 
-    $result = store_toggle_user_save($auth['uid'], $videoId);
+    $result = store_toggle_user_save($auth['uid'], $videoId, $meta, $active);
     if ($result === null) {
         json_fail('User not found', 404);
     }

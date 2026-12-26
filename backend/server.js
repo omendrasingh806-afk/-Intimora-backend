@@ -471,7 +471,11 @@ app.get("/api/videos/:id/stream", async (req, res) => {
     // A player whose CDN link failed asks for the byte stream itself: that call
     // must go straight to Telegram, otherwise a dead BestFile link would just be
     // handed back as another redirect to the same broken file.
-    const skipBestFile = req.query.source === "telegram";
+    // BestFile-only videos have no Telegram copy to fall back to, so the
+    // `source=telegram` request still resolves their BestFile link instead of
+    // ending on a 404.
+    const hasTgSource = kind === "trailer" ? !!(v.trailer && v.trailer.tg_doc_id) : !!v.video;
+    const skipBestFile = req.query.source === "telegram" && hasTgSource;
     // `download=1` asks for the bytes as a file instead of inline playback.
     const downloadMode = req.query.download === "1";
     const downloadName = ((v.title || v.id || "video").replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 70) || v.id || "video") + ".mp4";
@@ -505,7 +509,6 @@ app.get("/api/videos/:id/stream", async (req, res) => {
     }
 
     // BestFile-only videos have no Telegram copy to fall back to.
-    const hasTgSource = kind === "trailer" ? !!(v.trailer && v.trailer.tg_doc_id) : !!v.video;
     if (!hasTgSource) return fail(res, "No playable source for this video", 404);
 
     const streamFormat = kind === "trailer"
@@ -686,16 +689,41 @@ app.get("/api/auth/me", auth, async (req, res) => {
   } catch (e) { fail(res, e.message, 500); }
 });
 
+// An anime card is stored with its public facts (title, poster) beside the
+// namespaced id, in the same account collection message in the same Telegram
+// channel as every other like/save.
+function animeMetaFromBody(body, id) {
+  if (!body || typeof body !== "object" || !String(id).startsWith("anime-")) return null;
+  const title = typeof body["anime-title"] === "string" ? body["anime-title"].trim().slice(0, 200) : "";
+  const thumbnail = typeof body["anime-thumbnail"] === "string" ? body["anime-thumbnail"].trim() : "";
+  if (!title) return null;
+  try {
+    const url = new URL(thumbnail);
+    if (url.protocol !== "https:" || url.username || url.password) return null;
+  } catch { return null; }
+  return { "anime-title": title, "anime-thumbnail": thumbnail };
+}
+
+// The third-party record a like/save needs so `/api/user/liked` and the account
+// lists can draw the card again. Anime cards and other external titles share it.
+async function rememberExternalVideo(id, body) {
+  if (!body || typeof body !== "object") return;
+  const anime = animeMetaFromBody(body, id);
+  if (anime) {
+    await store.registerExternalVideo(id, { title: anime["anime-title"], thumbnailUrl: anime["anime-thumbnail"], source: "anime" });
+    return;
+  }
+  if (typeof body.video === "object" && body.video !== null) {
+    await store.registerExternalVideo(id, body.video);
+  }
+}
+
 // Like / unlike video (authenticated)
 app.post("/api/videos/:id/like", auth, async (req, res) => {
   try {
-    // A third-party video is remembered the first time it is liked, so the
-    // account's liked list can show it again. The id is always the URL's; the
-    // body only supplies its public facts, and is ignored for our own videos.
-    if (req.body && typeof req.body.video === "object" && req.body.video !== null) {
-      await store.registerExternalVideo(req.params.id, req.body.video);
-    }
-    const result = await users.toggleLike(req.userId, req.params.id);
+    await rememberExternalVideo(req.params.id, req.body);
+    const active = typeof req.body?.active === "boolean" ? req.body.active : undefined;
+    const result = await users.toggleLike(req.userId, req.params.id, { active, meta: animeMetaFromBody(req.body, req.params.id) });
     if (!result) return fail(res, "User not found", 404);
     ok(res, result);
   } catch (e) { fail(res, e.message, 500); }
@@ -704,10 +732,9 @@ app.post("/api/videos/:id/like", auth, async (req, res) => {
 // Save / unsave video (authenticated)
 app.post("/api/videos/:id/save", auth, async (req, res) => {
   try {
-    if (req.body && typeof req.body.video === "object" && req.body.video !== null) {
-      await store.registerExternalVideo(req.params.id, req.body.video);
-    }
-    const result = await users.toggleSave(req.userId, req.params.id);
+    await rememberExternalVideo(req.params.id, req.body);
+    const active = typeof req.body?.active === "boolean" ? req.body.active : undefined;
+    const result = await users.toggleSave(req.userId, req.params.id, { active, meta: animeMetaFromBody(req.body, req.params.id) });
     if (!result) return fail(res, "User not found", 404);
     ok(res, result);
   } catch (e) { fail(res, e.message, 500); }
