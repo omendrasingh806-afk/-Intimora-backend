@@ -62,9 +62,13 @@ if ($method === 'OPTIONS') {
 // Must stay here, before the /api path normalisation below.
 if (str_starts_with($_SERVER['REQUEST_URI'] ?? '/', '/__unlock')) {
     $back   = (string) ($_GET['back'] ?? '');
-    $host   = parse_url($back, PHP_URL_HOST) ?: '';
+    $host   = strtolower((string) (parse_url($back, PHP_URL_HOST) ?: ''));
     $scheme = parse_url($back, PHP_URL_SCHEME) ?: '';
-    $okBack = $scheme === 'https' && in_array($host, ['intimora.net', 'intimora.tg'], true);
+    // The public site, or this same host (the quiet in-page unlock returns to a
+    // small file on the host itself so the main page never has to reload).
+    $selfHost = strtolower((string) ($_SERVER['HTTP_HOST'] ?? ''));
+    $okBack = $scheme === 'https' && (in_array($host, ['intimora.net', 'intimora.tg'], true)
+        || ($selfHost !== '' && $host === $selfHost));
 
     $token = $_COOKIE['__test'] ?? '';
     if ($token !== '') {

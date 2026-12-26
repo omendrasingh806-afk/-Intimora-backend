@@ -268,13 +268,11 @@ async function handleGetServerEndpoint() {
       }
     );
   }
-  // A plain Node host needs no cookie check, so it is always preferred: the
-  // visitor gets the answer without an unlock page. PHP hosts are handed out
-  // only when no plain host is healthy. A random pick from the chosen pool still
-  // spreads arrivals over every host of that kind.
-  const plain = healthy.filter((s) => s.php !== true);
-  const pool = plain.length ? plain : healthy;
-  const server = pool[Math.floor(Math.random() * pool.length)];
+  // A cold isolate starts with the counter at zero, so counting alone would hand
+  // every visitor the first server in the list and leave the PHP hosts unused. A
+  // random healthy pick spreads arrivals over every host, and the `php` flag
+  // travels with it so the frontend picks the right transport.
+  const server = healthy[Math.floor(Math.random() * healthy.length)];
   return new Response(
     JSON.stringify({ ok: true, data: { server: server.url, php: server.php } }),
     {
