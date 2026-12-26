@@ -34,7 +34,7 @@ function toStreamFormat(m) {
 // served while it refreshes behind the request (stale-while-revalidate), and
 // concurrent requests share a single channel read. A write drops or patches the
 // copy, so an upload, a delete or a like is visible at once.
-const METADATA_TTL_MS = Math.max(1000, Number(process.env.METADATA_CACHE_MS) || 60000);
+const METADATA_TTL_MS = Math.max(1000, Number(process.env.METADATA_CACHE_MS) || 30000);
 let metaCache = null; // { at, metas }
 let metaInflight = null;
 
